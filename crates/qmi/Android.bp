@@ -5,6 +5,7 @@ rust_library {
     crate_name: "qmi",
     srcs: ["src/lib.rs"],
     edition: "2021",
+    rustlibs: ["libqrtr_rust"],
     vendor: true,
     host_supported: true,
 }
@@ -14,4 +15,11 @@ rust_test_host {
     crate_name: "qmi",
     srcs: ["src/lib.rs"],
     edition: "2021",
+    rustlibs: [
+        "liblibc",
+        "libqrtr_rust",
+    ],
+    test_options: {
+        unit_test: true,
+    },
 }

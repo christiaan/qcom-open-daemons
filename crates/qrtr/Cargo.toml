@@ -1,9 +1,10 @@
 [package]
 name = "qrtr"
-version = "0.0.0"
+version = "0.1.0"
 description = "QRTR (`AF_QIPCRTR`) sockets and name-service messages."
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
