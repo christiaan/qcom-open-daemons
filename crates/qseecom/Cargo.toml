@@ -1,0 +1,10 @@
+[package]
+name = "qseecom"
+version = "0.1.0"
+description = "QSEECom client: load Qualcomm TrustZone apps and send them commands."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
