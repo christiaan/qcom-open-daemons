@@ -5,6 +5,7 @@ rust_library {
     crate_name: "qrtr",
     srcs: ["src/lib.rs"],
     edition: "2021",
+    rustlibs: ["liblibc"],
     vendor: true,
     host_supported: true,
 }
@@ -14,4 +15,8 @@ rust_test_host {
     crate_name: "qrtr",
     srcs: ["src/lib.rs"],
     edition: "2021",
+    rustlibs: ["liblibc"],
+    test_options: {
+        unit_test: true,
+    },
 }
