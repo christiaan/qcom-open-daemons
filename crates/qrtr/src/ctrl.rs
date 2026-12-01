@@ -113,24 +113,41 @@ impl ServerRecord {
 pub enum CtrlPacket {
     Hello,
     /// A remote node went away.
-    Bye { node: u32 },
+    Bye {
+        node: u32,
+    },
     /// A service was published (also each lookup reply; see
     /// [`ServerRecord::is_end_of_list`]).
     NewServer(ServerRecord),
     /// A service was withdrawn.
     DelServer(ServerRecord),
     /// A port was closed.
-    DelClient { node: u32, port: u32 },
+    DelClient {
+        node: u32,
+        port: u32,
+    },
     /// Flow control: the sender may send to `node:port` again.
-    ResumeTx { node: u32, port: u32 },
+    ResumeTx {
+        node: u32,
+        port: u32,
+    },
     Exit,
     Ping,
     /// Ask the name service for matching services; it keeps sending updates
     /// for this filter until `DelLookup` or until the socket is closed.
-    NewLookup { service: u32, instance: u32 },
-    DelLookup { service: u32, instance: u32 },
+    NewLookup {
+        service: u32,
+        instance: u32,
+    },
+    DelLookup {
+        service: u32,
+        instance: u32,
+    },
     /// A command this crate doesn't know; the 16 bytes after `cmd` are kept.
-    Unknown { cmd: u32, body: [u8; 16] },
+    Unknown {
+        cmd: u32,
+        body: [u8; 16],
+    },
 }
 
 /// Error decoding a control packet.
@@ -208,19 +225,36 @@ impl CtrlPacket {
             return Err(DecodeError::TooShort { len: buf.len() });
         }
         let w = |i: usize| le32(buf, 4 + 4 * i);
-        let record = || ServerRecord { service: w(0), instance: w(1), node: w(2), port: w(3) };
+        let record = || ServerRecord {
+            service: w(0),
+            instance: w(1),
+            node: w(2),
+            port: w(3),
+        };
         let cmd = le32(buf, 0);
         Ok(match PacketType::from_u32(cmd) {
             Some(PacketType::Hello) => CtrlPacket::Hello,
             Some(PacketType::Bye) => CtrlPacket::Bye { node: w(0) },
             Some(PacketType::NewServer) => CtrlPacket::NewServer(record()),
             Some(PacketType::DelServer) => CtrlPacket::DelServer(record()),
-            Some(PacketType::DelClient) => CtrlPacket::DelClient { node: w(0), port: w(1) },
-            Some(PacketType::ResumeTx) => CtrlPacket::ResumeTx { node: w(0), port: w(1) },
+            Some(PacketType::DelClient) => CtrlPacket::DelClient {
+                node: w(0),
+                port: w(1),
+            },
+            Some(PacketType::ResumeTx) => CtrlPacket::ResumeTx {
+                node: w(0),
+                port: w(1),
+            },
             Some(PacketType::Exit) => CtrlPacket::Exit,
             Some(PacketType::Ping) => CtrlPacket::Ping,
-            Some(PacketType::NewLookup) => CtrlPacket::NewLookup { service: w(0), instance: w(1) },
-            Some(PacketType::DelLookup) => CtrlPacket::DelLookup { service: w(0), instance: w(1) },
+            Some(PacketType::NewLookup) => CtrlPacket::NewLookup {
+                service: w(0),
+                instance: w(1),
+            },
+            Some(PacketType::DelLookup) => CtrlPacket::DelLookup {
+                service: w(0),
+                instance: w(1),
+            },
             Some(PacketType::Data) | None => {
                 let mut body = [0u8; 16];
                 body.copy_from_slice(&buf[4..CTRL_PKT_LEN]);
@@ -238,7 +272,10 @@ mod tests {
     fn new_lookup_bytes() {
         // What the kernel's qmi_send_new_lookup() sends for WLFW (0x45),
         // version 1, instance 0.
-        let pkt = CtrlPacket::NewLookup { service: 0x45, instance: service_instance(1, 0) };
+        let pkt = CtrlPacket::NewLookup {
+            service: 0x45,
+            instance: service_instance(1, 0),
+        };
         assert_eq!(
             pkt.encode(),
             [10, 0, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -280,19 +317,36 @@ mod tests {
         // BYE carries client.node at offset 4; DEL_CLIENT node and port at 4 and 8.
         let bye = [3, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(CtrlPacket::decode(&bye), Ok(CtrlPacket::Bye { node: 7 }));
-        let del = [6, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let del = [
+            6, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         assert_eq!(
             CtrlPacket::decode(&del),
-            Ok(CtrlPacket::DelClient { node: 1, port: 0x4010 })
+            Ok(CtrlPacket::DelClient {
+                node: 1,
+                port: 0x4010
+            })
         );
-        assert_eq!(CtrlPacket::DelClient { node: 1, port: 0x4010 }.encode(), del);
+        assert_eq!(
+            CtrlPacket::DelClient {
+                node: 1,
+                port: 0x4010
+            }
+            .encode(),
+            del
+        );
         let resume = CtrlPacket::ResumeTx { node: 5, port: 9 };
         assert_eq!(CtrlPacket::decode(&resume.encode()), Ok(resume));
     }
 
     #[test]
     fn all_known_types_round_trip() {
-        let rec = ServerRecord { service: 1, instance: 2, node: 3, port: 4 };
+        let rec = ServerRecord {
+            service: 1,
+            instance: 2,
+            node: 3,
+            port: 4,
+        };
         for pkt in [
             CtrlPacket::Hello,
             CtrlPacket::Bye { node: 9 },
@@ -302,8 +356,14 @@ mod tests {
             CtrlPacket::ResumeTx { node: 1, port: 2 },
             CtrlPacket::Exit,
             CtrlPacket::Ping,
-            CtrlPacket::NewLookup { service: 5, instance: 6 },
-            CtrlPacket::DelLookup { service: 5, instance: 6 },
+            CtrlPacket::NewLookup {
+                service: 5,
+                instance: 6,
+            },
+            CtrlPacket::DelLookup {
+                service: 5,
+                instance: 6,
+            },
         ] {
             assert_eq!(CtrlPacket::decode(&pkt.encode()), Ok(pkt));
         }
@@ -317,12 +377,20 @@ mod tests {
         let pkt = CtrlPacket::decode(&bytes).unwrap();
         assert!(matches!(pkt, CtrlPacket::Unknown { cmd: 0x42, body } if body[0] == 0xaa));
         assert_eq!(&pkt.encode()[..], &bytes[..20]);
-        assert_eq!(CtrlPacket::decode(&bytes[..19]), Err(DecodeError::TooShort { len: 19 }));
+        assert_eq!(
+            CtrlPacket::decode(&bytes[..19]),
+            Err(DecodeError::TooShort { len: 19 })
+        );
     }
 
     #[test]
     fn lookup_filter() {
-        let rec = ServerRecord { service: 0x45, instance: service_instance(1, 0), node: 0, port: 1 };
+        let rec = ServerRecord {
+            service: 0x45,
+            instance: service_instance(1, 0),
+            node: 0,
+            port: 1,
+        };
         assert!(rec.matches(0x45, 0));
         assert!(rec.matches(0, 0));
         assert!(rec.matches(0x45, 1));

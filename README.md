@@ -50,6 +50,22 @@ On the host, for tests (the AOSP tree ships a Rust toolchain):
 cargo test
 ```
 
+The crates depend only on `std` and `libc`. Without network access, point
+`libc` at the AOSP tree's copy in an untracked `.cargo/config.toml`, and
+use the AOSP toolchain:
+
+```
+# .cargo/config.toml
+[patch.crates-io]
+libc = { path = "<aosp>/external/rust/android-crates-io/crates/libc" }
+
+PATH=<aosp>/prebuilts/rust-toolchain/linux-x86/<version>/bin:$PATH cargo test --offline
+```
+
+Tests that need a real `AF_QIPCRTR` socket run where the kernel has the
+`qrtr` module loaded (it includes the name service since Linux 5.7) and
+skip themselves elsewhere.
+
 On Android: add this repository to the device manifest (for doha on a
 test branch of doha-lineage, at `vendor/open/qcom-daemons`) and build the
 modules named in the `Android.bp` files. Replacements are installed under

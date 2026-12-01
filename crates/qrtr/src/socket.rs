@@ -22,10 +22,18 @@ const SOCKADDR_LEN: libc::socklen_t = mem::size_of::<SockaddrQrtr>() as libc::so
 
 impl SockaddrQrtr {
     fn new(addr: Addr) -> Self {
-        SockaddrQrtr { sq_family: AF_QIPCRTR as libc::sa_family_t, sq_node: addr.node, sq_port: addr.port }
+        SockaddrQrtr {
+            sq_family: AF_QIPCRTR as libc::sa_family_t,
+            sq_node: addr.node,
+            sq_port: addr.port,
+        }
     }
     fn zeroed() -> Self {
-        SockaddrQrtr { sq_family: 0, sq_node: 0, sq_port: 0 }
+        SockaddrQrtr {
+            sq_family: 0,
+            sq_node: 0,
+            sq_port: 0,
+        }
     }
 }
 
@@ -68,9 +76,12 @@ impl Socket {
     /// `CAP_NET_ADMIN`.
     pub fn bind(port: u32) -> io::Result<Self> {
         // SAFETY: plain syscall; the result is checked before use.
-        let raw = cvt(unsafe { libc::socket(AF_QIPCRTR, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+        let raw =
+            cvt(unsafe { libc::socket(AF_QIPCRTR, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
         // SAFETY: `raw` is a freshly created fd that nothing else owns.
-        let sock = Socket { fd: unsafe { OwnedFd::from_raw_fd(raw) } };
+        let sock = Socket {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        };
         // The kernel only accepts a bind to its own node id, which a new
         // socket already reports through getsockname().
         let mut sa = sock.raw_local()?;
@@ -78,7 +89,11 @@ impl Socket {
         sa.sq_port = port;
         // SAFETY: `sa` is a valid sockaddr_qrtr of SOCKADDR_LEN bytes.
         cvt(unsafe {
-            libc::bind(sock.as_raw_fd(), &sa as *const SockaddrQrtr as *const libc::sockaddr, SOCKADDR_LEN)
+            libc::bind(
+                sock.as_raw_fd(),
+                &sa as *const SockaddrQrtr as *const libc::sockaddr,
+                SOCKADDR_LEN,
+            )
         })?;
         Ok(sock)
     }
@@ -88,7 +103,11 @@ impl Socket {
         let mut len = SOCKADDR_LEN;
         // SAFETY: `sa` and `len` are valid for writes of SOCKADDR_LEN bytes.
         cvt(unsafe {
-            libc::getsockname(self.as_raw_fd(), &mut sa as *mut SockaddrQrtr as *mut libc::sockaddr, &mut len)
+            libc::getsockname(
+                self.as_raw_fd(),
+                &mut sa as *mut SockaddrQrtr as *mut libc::sockaddr,
+                &mut len,
+            )
         })?;
         Ok(sa)
     }
@@ -124,14 +143,22 @@ impl Socket {
     /// timeout. A datagram longer than `buf` is truncated, so pass a buffer
     /// that fits the largest expected message (a QMI message is at most
     /// 7 + 65535 bytes).
-    pub fn recv_from(&self, buf: &mut [u8], timeout: Option<Duration>) -> io::Result<Option<(Addr, usize)>> {
+    pub fn recv_from(
+        &self,
+        buf: &mut [u8],
+        timeout: Option<Duration>,
+    ) -> io::Result<Option<(Addr, usize)>> {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let ms = match deadline {
                 None => -1,
                 Some(d) => poll_ms(d.saturating_duration_since(Instant::now())),
             };
-            let mut pfd = libc::pollfd { fd: self.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: self.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // SAFETY: one valid pollfd.
             let r = unsafe { libc::poll(&mut pfd, 1, ms) };
             if r < 0 {
@@ -159,7 +186,10 @@ impl Socket {
             };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
                     continue;
                 }
                 return Err(e);
@@ -179,13 +209,23 @@ impl Socket {
     /// service drops the record when the socket is closed.
     pub fn publish(&self, service: u32, instance: u32) -> io::Result<()> {
         let me = self.local_addr()?;
-        self.send_ctrl(&CtrlPacket::NewServer(ServerRecord { service, instance, node: me.node, port: me.port }))
+        self.send_ctrl(&CtrlPacket::NewServer(ServerRecord {
+            service,
+            instance,
+            node: me.node,
+            port: me.port,
+        }))
     }
 
     /// Withdraws a service published with [`Socket::publish`] (`DEL_SERVER`).
     pub fn unpublish(&self, service: u32, instance: u32) -> io::Result<()> {
         let me = self.local_addr()?;
-        self.send_ctrl(&CtrlPacket::DelServer(ServerRecord { service, instance, node: me.node, port: me.port }))
+        self.send_ctrl(&CtrlPacket::DelServer(ServerRecord {
+            service,
+            instance,
+            node: me.node,
+            port: me.port,
+        }))
     }
 
     /// Registers a lookup (`NEW_LOOKUP`) without waiting for the reply. The
@@ -210,7 +250,12 @@ impl Socket {
     /// are dropped, so call this before using the socket for traffic. The
     /// lookup stays registered, so later changes keep arriving here as
     /// control packets.
-    pub fn lookup(&self, service: u32, instance: u32, timeout: Duration) -> io::Result<Vec<ServerRecord>> {
+    pub fn lookup(
+        &self,
+        service: u32,
+        instance: u32,
+        timeout: Duration,
+    ) -> io::Result<Vec<ServerRecord>> {
         let deadline = Instant::now() + timeout;
         self.start_lookup(service, instance)?;
         let mut found = Vec::new();
@@ -218,7 +263,10 @@ impl Socket {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let Some((from, n)) = self.recv_from(&mut buf, Some(left))? else {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "QRTR lookup: no end-of-list record"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "QRTR lookup: no end-of-list record",
+                ));
             };
             if !from.is_ctrl() {
                 continue;
@@ -235,7 +283,12 @@ impl Socket {
     /// Returns the first service matching `(service, instance)`, waiting up
     /// to `timeout` for one to be published. `Ok(None)` means none appeared
     /// in time. Like [`Socket::lookup`], it leaves the lookup registered.
-    pub fn wait_for_service(&self, service: u32, instance: u32, timeout: Duration) -> io::Result<Option<ServerRecord>> {
+    pub fn wait_for_service(
+        &self,
+        service: u32,
+        instance: u32,
+        timeout: Duration,
+    ) -> io::Result<Option<ServerRecord>> {
         let deadline = Instant::now() + timeout;
         if let Some(r) = self.lookup(service, instance, timeout)?.first() {
             return Ok(Some(*r));
@@ -276,7 +329,11 @@ pub fn lookup(service: u32, instance: u32, timeout: Duration) -> io::Result<Vec<
 }
 
 /// [`Socket::wait_for_service`] on a temporary socket.
-pub fn wait_for_service(service: u32, instance: u32, timeout: Duration) -> io::Result<Option<ServerRecord>> {
+pub fn wait_for_service(
+    service: u32,
+    instance: u32,
+    timeout: Duration,
+) -> io::Result<Option<ServerRecord>> {
     Socket::open()?.wait_for_service(service, instance, timeout)
 }
 
@@ -331,11 +388,15 @@ mod tests {
         let instance = crate::service_instance(1, 2);
         server.publish(service, instance).unwrap();
 
-        let found = wait_for_service(service, instance, t).unwrap().expect("published service");
+        let found = wait_for_service(service, instance, t)
+            .unwrap()
+            .expect("published service");
         assert_eq!(found.addr(), server.local_addr().unwrap());
         assert_eq!((found.version(), found.instance_id()), (1, 2));
         // A different instance doesn't match.
-        assert!(lookup(service, crate::service_instance(1, 3), t).unwrap().is_empty());
+        assert!(lookup(service, crate::service_instance(1, 3), t)
+            .unwrap()
+            .is_empty());
 
         let client = Socket::open().unwrap();
         client.send_to(found.addr(), b"ping").unwrap();
@@ -343,7 +404,10 @@ mod tests {
         let (from, n) = loop {
             // The name service may also send us DEL_CLIENT for sockets
             // closed by other tests; skip control packets.
-            let (from, n) = server.recv_from(&mut buf, Some(t)).unwrap().expect("datagram");
+            let (from, n) = server
+                .recv_from(&mut buf, Some(t))
+                .unwrap()
+                .expect("datagram");
             if !from.is_ctrl() {
                 break (from, n);
             }

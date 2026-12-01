@@ -100,7 +100,10 @@ mod tests {
             Ok(Packet::Control(CtrlPacket::Bye { node: 3 }))
         );
         // The same bytes from a normal port are just data.
-        assert_eq!(classify(Addr::new(1, 0x4001), &pkt), Ok(Packet::Data(&pkt[..])));
+        assert_eq!(
+            classify(Addr::new(1, 0x4001), &pkt),
+            Ok(Packet::Data(&pkt[..]))
+        );
         // A short packet from the control port is an error.
         assert!(classify(Addr::new(1, PORT_CTRL), &pkt[..8]).is_err());
     }
