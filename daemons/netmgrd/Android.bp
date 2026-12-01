@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Open replacement for /vendor/bin/netmgrd, installed under its own name.
+// Nothing here is installed unless a product lists the modules in
+// PRODUCT_PACKAGES, and the .rc's service is `disabled`, so adding this
+// directory to a tree changes nothing by itself. See README.md.
+
+rust_defaults {
+    name: "netmgrd_open_defaults",
+    crate_name: "netmgrd_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "liblibc",
+        "libqmi_rust",
+        "libqrtr_rust",
+    ],
+}
+
+rust_binary {
+    name: "netmgrd-open",
+    defaults: ["netmgrd_open_defaults"],
+    vendor: true,
+    shared_libs: ["liblog"],
+}
+
+rust_test_host {
+    name: "netmgrd-open_test",
+    defaults: ["netmgrd_open_defaults"],
+    // config.rs tests that the shipped config parses.
+    compile_data: ["netmgrd-open.conf"],
+    test_options: {
+        unit_test: true,
+    },
+}
+
+// Separate modules so the binary can be installed without its init
+// service; list them explicitly to get them.
+prebuilt_etc {
+    name: "netmgrd-open.rc",
+    src: "netmgrd-open.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "netmgrd-open.conf",
+    src: "netmgrd-open.conf",
+    vendor: true,
+}

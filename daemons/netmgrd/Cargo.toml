@@ -1,0 +1,16 @@
+[package]
+name = "netmgrd-open"
+version = "0.1.0"
+description = "Open replacement for Qualcomm's netmgrd: QMI data-port set-up and rmnet links."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "netmgrd-open"
+path = "src/main.rs"
+
+[dependencies]
+qmi = { path = "../../crates/qmi" }
+qrtr = { path = "../../crates/qrtr" }
+libc = "0.2"

@@ -9,7 +9,8 @@ working open implementations for mainline aren't rewritten here: the
 modem boot chain uses Linaro's `qrtr`, `pd-mapper`, `rmtfs` and
 `tqftpserv`.
 
-Status: skeleton only. Nothing here runs yet.
+Status: early. Host-tested so far, nothing run on a phone yet:
+`libs/mdmdetect` and `daemons/netmgrd` (milestone 1).
 
 ## Clean-room rule
 

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Init service for netmgrd-open. Not installed by default (module
+# "netmgrd-open.rc") and `disabled`: it never starts by itself. For a test
+# next to the stock blobs, stop the stock daemon and start this one:
+#   setprop ctl.stop vendor.netmgrd; setprop ctl.start vendor.netmgrd_open
+# The stock netmgrd.rc stays in place: its `on boot` creates
+# /dev/socket/netmgr (0750 radio radio), which this service needs.
+#
+# SELinux: the binary needs a domain. On a test build, label it with the
+# stock daemon's exec type in vendor file_contexts:
+#   /vendor/bin/netmgrd-open  u:object_r:vendor_netmgrd_exec:s0
+
+service vendor.netmgrd_open /vendor/bin/netmgrd-open -c /vendor/etc/netmgrd-open.conf
+    class main
+    disabled
+    user radio
+    group radio inet net_raw system
+    capabilities NET_ADMIN NET_RAW BLOCK_SUSPEND
