@@ -1,0 +1,17 @@
+[package]
+name = "mdmdetect"
+version = "0.1.0"
+description = "Open replacement for the vendor libmdmdetect.so: modem and subsystem discovery."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the libmdmdetect.so that vendor daemons load; rlib: for the tests.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Without /sys/bus/msm_subsys (mainline kernels), report modems from
+# /sys/class/remoteproc instead of failing (the spec's option B). Off by
+# default: on mainline the recommended answer is the failure (option A).
+remoteproc = []

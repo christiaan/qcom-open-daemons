@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Drop-in replacement for the vendor /vendor/lib{,64}/libmdmdetect.so.
+// The module is named libmdmdetect_open so it can sit next to the blob's
+// prebuilt module in the same tree; stem gives it the vendor library's
+// file name and soname, which is what the vendor binaries ask for.
+rust_ffi_shared {
+    name: "libmdmdetect_open",
+    stem: "libmdmdetect",
+    crate_name: "mdmdetect",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    vendor: true,
+    compile_multilib: "both",
+    shared_libs: ["liblog"],
+    export_include_dirs: ["include"],
+    // For a mainline kernel that should still report a modem entry from
+    // /sys/class/remoteproc, add: features: ["remoteproc"],
+}
+
+rust_test_host {
+    name: "libmdmdetect_open_test",
+    crate_name: "mdmdetect",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_options: {
+        unit_test: true,
+    },
+}

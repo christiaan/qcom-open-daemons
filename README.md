@@ -37,9 +37,11 @@ The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, services)
 daemons/<name>/   one directory per replacement daemon
+libs/<name>/      one directory per replacement vendor shared library
+                  (C ABI, same file name and soname as the blob)
 ```
 
-Each crate and daemon has a `Cargo.toml` for host builds and tests and an
+Each crate, daemon and library has a `Cargo.toml` for host builds and tests and an
 `Android.bp` for Soong.
 
 ## Building
@@ -62,15 +64,26 @@ libc = { path = "<aosp>/external/rust/android-crates-io/crates/libc" }
 PATH=<aosp>/prebuilts/rust-toolchain/linux-x86/<version>/bin:$PATH cargo test --offline
 ```
 
+To type-check for the phone, the AOSP toolchain's Android standard
+library is built with `panic=abort`, which a `cdylib` (the `libs/`
+crates) must match:
+
+```
+CARGO_PROFILE_DEV_PANIC=abort cargo clippy --offline --lib -p mdmdetect --target aarch64-linux-android
+```
+
 Tests that need a real `AF_QIPCRTR` socket run where the kernel has the
 `qrtr` module loaded (it includes the name service since Linux 5.7) and
 skip themselves elsewhere.
 
 On Android: add this repository to the device manifest (for doha on a
 test branch of doha-lineage, at `vendor/open/qcom-daemons`) and build the
-modules named in the `Android.bp` files. Replacements are installed under
-their own names and enabled per daemon by overriding its init `.rc`
-service; they are not part of any release build until tested.
+modules named in the `Android.bp` files. Replacement daemons are installed
+under their own names and enabled per daemon by overriding its init `.rc`
+service. Replacement libraries have their own module name (e.g.
+`libmdmdetect_open`) but install under the blob's file name, so the blob
+must be left out of the build when one is added. None of them is part of
+a release build until tested.
 
 ## License
 
