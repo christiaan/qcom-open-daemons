@@ -40,6 +40,7 @@ crates/qmi/       QMI message encoding and decoding (TLVs, services)
 daemons/<name>/   one directory per replacement daemon
 libs/<name>/      one directory per replacement vendor shared library
                   (C ABI, same file name and soname as the blob)
+tools/<name>/     test tools and proofs of concept (e.g. tools/camraw)
 ```
 
 Each crate, daemon and library has a `Cargo.toml` for host builds and tests and an

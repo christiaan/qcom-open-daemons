@@ -1,0 +1,14 @@
+[package]
+name = "camraw"
+version = "0.1.0"
+description = "Proof of concept (doha_android#127): one RAW10 frame from doha's front camera through camera_v2 ioctls, no vendor camera libraries."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "camraw"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
