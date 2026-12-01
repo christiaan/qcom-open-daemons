@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+rust_library {
+    name: "libqmi_rust",
+    crate_name: "qmi",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    vendor: true,
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "libqmi_rust_test",
+    crate_name: "qmi",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+}

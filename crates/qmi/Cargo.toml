@@ -1,0 +1,9 @@
+[package]
+name = "qmi"
+version = "0.0.0"
+description = "QMI message encoding and decoding: QMUX/QRTR framing, TLVs, service and message IDs."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
