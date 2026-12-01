@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Test tool, installed only if a product lists it in PRODUCT_PACKAGES.
+
+rust_defaults {
+    name: "fpc_probe_defaults",
+    crate_name: "fpc_probe",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: ["libqseecom_rust"],
+}
+
+rust_binary {
+    name: "fpc-probe",
+    defaults: ["fpc_probe_defaults"],
+    vendor: true,
+}
+
+rust_test_host {
+    name: "fpc-probe_test",
+    defaults: ["fpc_probe_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}

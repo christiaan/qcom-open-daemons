@@ -9,8 +9,10 @@ working open implementations for mainline aren't rewritten here: the
 modem boot chain uses Linaro's `qrtr`, `pd-mapper`, `rmtfs` and
 `tqftpserv`.
 
-Status: early. Host-tested so far, nothing run on a phone yet:
-`libs/mdmdetect` and `daemons/netmgrd` (milestone 1).
+Status: early. Host-tested so far: `libs/mdmdetect` and
+`daemons/netmgrd` (milestone 1). Run on a phone: `crates/qseecom` (4.14
+backend) through `tools/fpc-probe`, which loads the FPC fingerprint TA
+and reads its build info.
 
 ## Clean-room rule
 
@@ -37,12 +39,14 @@ The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
 ```
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, services)
+crates/qseecom/   QSEECom client: load TrustZone apps, send them commands
 daemons/<name>/   one directory per replacement daemon
 libs/<name>/      one directory per replacement vendor shared library
                   (C ABI, same file name and soname as the blob)
+tools/<name>/     test and probe tools, not installed by default
 ```
 
-Each crate, daemon and library has a `Cargo.toml` for host builds and tests and an
+Each crate, daemon, library and tool has a `Cargo.toml` for host builds and tests and an
 `Android.bp` for Soong.
 
 ## Building
