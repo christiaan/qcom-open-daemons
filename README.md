@@ -2,9 +2,12 @@
 
 Open-source replacements, written in Rust, for the closed Qualcomm
 userspace daemons on Android phones, starting with the Motorola Moto G8
-Plus (doha, SM6125). Examples: the modem boot chain (`qrtr-ns`,
-`pd-mapper`, `rmt_storage`, `tftp_server`), and later fingerprint,
-location and radio services.
+Plus (doha, SM6125). The goal is running Android on a mainline Linux
+kernel, so this repo replaces the daemons that can't run there because
+they depend on Qualcomm's downstream kernel interfaces. Daemons with
+working open implementations for mainline aren't rewritten here: the
+modem boot chain uses Linaro's `qrtr`, `pd-mapper`, `rmtfs` and
+`tqftpserv`.
 
 Status: skeleton only. Nothing here runs yet.
 
