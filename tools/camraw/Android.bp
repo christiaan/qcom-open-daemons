@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// camraw: test tool for doha_android#127 (one RAW frame from the front
+// camera without the vendor camera libraries). Not part of any product;
+// build it by name. 32-bit only: the camera_v2 ioctls were observed through
+// the kernel's compat path, and ioc.rs checks the 32-bit command values at
+// compile time.
+
+rust_defaults {
+    name: "camraw_defaults",
+    crate_name: "camraw",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+}
+
+rust_binary {
+    name: "camraw",
+    defaults: ["camraw_defaults"],
+    compile_multilib: "32",
+}
+
+rust_test_host {
+    name: "camraw_test",
+    defaults: ["camraw_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}

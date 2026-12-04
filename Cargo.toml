@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qrtr", "crates/qmi", "crates/qseecom", "daemons/netmgrd", "libs/mdmdetect", "tools/fpc-probe"]
+members = ["crates/qrtr", "crates/qmi", "crates/qseecom", "daemons/netmgrd", "libs/mdmdetect", "tools/camraw", "tools/fpc-probe"]
 
 [workspace.package]
 edition = "2021"
