@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+rust_library {
+    name: "libqseecom_rust",
+    crate_name: "qseecom",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+    vendor: true,
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "libqseecom_rust_test",
+    crate_name: "qseecom",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+    test_options: {
+        unit_test: true,
+    },
+}
