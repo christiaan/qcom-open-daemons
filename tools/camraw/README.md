@@ -85,6 +85,14 @@ level 64 and writes a half-resolution PPM per Bayer order.
   register writes, no dual-VFE sync).
 - RDI0 SOF every 40 ms with the first exposure block, 80 ms with frame
   length 0x2A12; the requested frame is dequeued from the session node.
-- Frames taken in the dark only: data at black level 64 plus noise that
-  grows with gain (max 18 → 44 above black). Bayer order and image check
-  wait for a lit scene.
+- Dark-room frames: data at black level 64 plus noise that grows with
+  gain (max 18 → 44 above black).
+
+## Lit-room frame (2026-12-04)
+
+- Default exposure, lit room: median 153 above black, max 959; a sharp,
+  recognisable image of the room.
+- Bayer order **GRBG**: greens on the diagonal, and a known yellow
+  sticker is yellow with GRBG and cyan with GBRG.
+- Rotate 90 degrees counter-clockwise for an upright image; it is not
+  mirrored.
