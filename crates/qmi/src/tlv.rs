@@ -329,6 +329,12 @@ impl TlvWriter {
         self.put_with(tlv_type, |out| encode_var_array(out, items, prefix))
     }
 
+    /// Overwrites the payload built so far with zeros, for payloads that
+    /// carried a secret (a PIN) once [`TlvWriter::finish`] has copied it.
+    pub(crate) fn wipe(&mut self) {
+        crate::sensitive::wipe(&mut self.buf);
+    }
+
     /// The finished payload.
     pub fn finish(&self) -> Result<Vec<u8>, EncodeError> {
         if let Some(e) = self.err {

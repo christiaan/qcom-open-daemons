@@ -236,6 +236,59 @@ pub fn registration(ss: &ServingSystem, emergency_calls: bool) -> Registration {
     }
 }
 
+/// Long and short operator names from QMI NAS Get PLMN Name, decoded
+/// ([`crate::text::network_name`]). Either may stand in for the other
+/// when the modem gives only one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkNames {
+    pub long: String,
+    pub short: String,
+}
+
+impl NetworkNames {
+    /// From a Get PLMN Name response; `None` if it holds no name.
+    pub fn from_plmn_name(n: &qmi::nas::PlmnName) -> Option<Self> {
+        let long = crate::text::network_name(&n.long);
+        let short = crate::text::network_name(&n.short);
+        match (long.is_empty(), short.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(NetworkNames {
+                long: short.clone(),
+                short,
+            }),
+            (false, true) => Some(NetworkNames {
+                short: long.clone(),
+                long,
+            }),
+            (false, false) => Some(NetworkNames { long, short }),
+        }
+    }
+}
+
+/// Fills empty operator names (`getOperator` and the cells'
+/// `operatorNames`) with `names`. Names the serving system gave are kept.
+pub fn fill_operator_names(reg: &mut Registration, names: &NetworkNames) {
+    let fill = |op: &mut OperatorInfo| {
+        if op.alpha_long.is_empty() && op.alpha_short.is_empty() {
+            op.alpha_long.clone_from(&names.long);
+            op.alpha_short.clone_from(&names.short);
+        }
+    };
+    if let Some(op) = reg.operator.as_mut() {
+        fill(op);
+    }
+    for r in [&mut reg.voice, &mut reg.data] {
+        match &mut r.cell_identity {
+            CellIdentity::Gsm(f)
+            | CellIdentity::Wcdma(f)
+            | CellIdentity::TdScdma(f)
+            | CellIdentity::Lte(f)
+            | CellIdentity::Nr(f) => fill(&mut f.operator_names),
+            CellIdentity::None => {}
+        }
+    }
+}
+
 /// Camped on a cell with limited service (not registered, but the cell
 /// would take emergency calls).
 fn camped(ss: &ServingSystem) -> bool {

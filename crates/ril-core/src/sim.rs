@@ -186,7 +186,53 @@ pub fn iccid_from_ef(ef: &[u8]) -> Option<Sensitive<String>> {
     (!s.is_empty()).then(|| Sensitive::new(s))
 }
 
-fn hex_upper(bytes: &[u8]) -> String {
+/// The UIM session for the application `aid` on card `slot`: the
+/// provisioning session if the application is the primary or secondary
+/// GW or 1x one (what the modem uses for service), else a non-provisioning
+/// session naming it by AID. `None` if no application on the card has
+/// that AID (or `slot` has no non-provisioning session type).
+///
+/// An empty `aid` is up to the caller: a card session for card-level
+/// files ([`card_session`]), the primary application for PIN requests.
+pub fn app_session(qmi: &uim::CardStatus, slot: u8, aid: &[u8]) -> Option<uim::Session> {
+    use uim::session_type::*;
+    let card = qmi.cards.get(slot as usize)?;
+    let idx = card.applications.iter().position(|a| a.aid == aid)?;
+    for (index, session) in [
+        (qmi.index_gw_primary, PRIMARY_GW_PROVISIONING),
+        (qmi.index_1x_primary, PRIMARY_1X_PROVISIONING),
+        (qmi.index_gw_secondary, SECONDARY_GW_PROVISIONING),
+        (qmi.index_1x_secondary, SECONDARY_1X_PROVISIONING),
+    ] {
+        if index.get() == Some((slot, idx as u8)) {
+            return Some(uim::Session::new(session));
+        }
+    }
+    Some(uim::Session {
+        session_type: nonprovisioning(slot)?,
+        aid: aid.to_vec(),
+    })
+}
+
+/// The session for files of the card itself (under the MF, not in an
+/// application), e.g. EF ICCID.
+pub fn card_session(slot: u8) -> Option<uim::Session> {
+    uim::session_type::card(slot).map(uim::Session::new)
+}
+
+/// Bytes from hex as Android passes AIDs and paths (either case); `None`
+/// for an odd length or a non-hex character.
+pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub(crate) fn hex_upper(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

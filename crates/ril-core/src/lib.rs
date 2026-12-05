@@ -19,25 +19,40 @@
 //!    answer from [`RilState`]'s accessors, converting the [`aidl`] mirror
 //!    types field by field.
 //!
-//! The mapping modules ([`modem`], [`sim`], [`network`]) can also be used
-//! on their own.
+//! 4. Requests that go to the modem and back without changing this state
+//!    are planned and answered by [`iccio`] (`iccIoForApp`,
+//!    `getImsiForApp`) and [`pin`] (PIN, PUK and PIN change requests):
+//!    `plan` gives the QMI request or the `RadioError` to answer at once,
+//!    `result` maps the response.
 //!
-//! Privacy: ICCID and cell location are [`qmi::Sensitive`], whose `Debug`
-//! hides the value, so logging any type of this crate with `{:?}` prints
-//! no ICCID, IMSI, IMEI, phone number or location. (IMSI, IMEI and phone
-//! numbers don't pass through this crate at all.)
+//! The mapping modules ([`modem`], [`sim`], [`network`], [`files`],
+//! [`text`]) can also be used on their own.
+//!
+//! Privacy: ICCID, IMSI, SIM file contents and cell location are
+//! [`qmi::Sensitive`], whose `Debug` hides the value, so logging any type
+//! of this crate with `{:?}` prints no ICCID, IMSI, location or phone book
+//! entry. PINs and PUKs only exist as [`qmi::uim::Pin`] (prints nothing);
+//! [`pin::Action`]'s `Debug` leaves them out too. IMEI and phone numbers
+//! don't pass through this crate.
 //!
 //! Sources: the AIDL files in AOSP `hardware/interfaces/radio/aidl`
 //! (Android 17) for the Android side; libqmi's `data/qmi-service-*.json`
 //! and published enum documentation for QMI (through the `qmi` crate);
-//! 3GPP TS 27.007 and ETSI TS 102 221 for ASU, Ec/No and EF ICCID. No code
-//! from any RIL was used.
+//! 3GPP TS 27.007 for ASU, Ec/No and +CRSM, ETSI TS 102 221 for EF ICCID,
+//! PIN formats and SIM alpha coding, 3GPP TS 31.102 and 51.011 for EF
+//! IMSI, AD, SPN and the GET RESPONSE layout, 3GPP TS 23.038 and 24.008
+//! for the GSM alphabet and network names. No code from any RIL was
+//! used.
 
 pub mod aidl;
+pub mod files;
+pub mod iccio;
 pub mod modem;
 pub mod network;
+pub mod pin;
 pub mod sim;
 pub mod startup;
 mod state;
+pub mod text;
 
-pub use state::{Config, Event, Notification, RilState};
+pub use state::{CardToken, Config, Event, Notification, PlmnNameRequest, RilState};

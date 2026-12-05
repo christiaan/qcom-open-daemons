@@ -201,6 +201,51 @@ pub struct CardStatus {
     pub port_id: i32,
 }
 
+/// `android.hardware.radio.RadioError` values the SIM requests answer
+/// with (`RadioResponseInfo.error`).
+pub mod radio_error {
+    pub const NONE: i32 = 0;
+    pub const RADIO_NOT_AVAILABLE: i32 = 1;
+    pub const PASSWORD_INCORRECT: i32 = 3;
+    pub const SIM_PIN2: i32 = 4;
+    pub const SIM_PUK2: i32 = 5;
+    pub const REQUEST_NOT_SUPPORTED: i32 = 6;
+    pub const NO_MEMORY: i32 = 37;
+    pub const INTERNAL_ERR: i32 = 38;
+    pub const SIM_ERR: i32 = 43;
+    pub const INVALID_ARGUMENTS: i32 = 44;
+    pub const INVALID_SIM_STATE: i32 = 45;
+}
+
+/// `android.hardware.radio.sim.IccIo`: an `iccIoForApp` request (TS 27.007
+/// +CRSM). `data` and `pin2` aren't mirrored: only reads are supported so
+/// far.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IccIo {
+    /// The +CRSM command: READ BINARY 176 (0xB0), READ RECORD 178 (0xB2),
+    /// GET RESPONSE 192 (0xC0), ...
+    pub command: i32,
+    pub file_id: i32,
+    /// File ids of the DFs above the EF, in hex, e.g. `"3F007FFF"`; with
+    /// or without the MF.
+    pub path: String,
+    pub p1: i32,
+    pub p2: i32,
+    pub p3: i32,
+    /// The application's AID in hex; empty for card-level files.
+    pub aid: String,
+}
+
+/// `android.hardware.radio.sim.IccIoResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IccIoResult {
+    pub sw1: i32,
+    pub sw2: i32,
+    /// The bytes read, in hex. [`Sensitive`]: EF ICCID, EF IMSI and the
+    /// phone book are read this way.
+    pub sim_response: Sensitive<String>,
+}
+
 /// `android.hardware.radio.network.OperatorInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OperatorInfo {
@@ -435,5 +480,7 @@ mod tests {
         assert_eq!(PersoSubstate::SimSpn as i32, 25);
         assert_eq!(PersoSubstate::SimNsSpPuk as i32, 34);
         assert_eq!(LteSignalStrength::default().rsrp, 0x7fff_ffff);
+        assert_eq!(radio_error::SIM_ERR, 43);
+        assert_eq!(radio_error::INVALID_SIM_STATE, 45);
     }
 }

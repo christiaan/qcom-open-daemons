@@ -107,18 +107,30 @@ pub mod result_code {
 }
 
 /// Common values of [`ResponseResult::error`] (`QMI_ERR_*_V01` in the
-/// kernel's `qmi.h`). Services define more.
+/// kernel's `qmi.h`; the PIN and SIM file ones are libqmi's
+/// `QmiProtocolError`). Services define more.
 pub mod error_code {
     pub const NONE: u16 = 0;
     pub const MALFORMED_MSG: u16 = 1;
     pub const NO_MEMORY: u16 = 2;
     pub const INTERNAL: u16 = 3;
     pub const CLIENT_IDS_EXHAUSTED: u16 = 5;
+    pub const INVALID_PIN_ID: u16 = 11;
+    pub const INCORRECT_PIN: u16 = 12;
+    pub const NO_EFFECT: u16 = 26;
+    pub const PIN_BLOCKED: u16 = 35;
+    pub const PIN_ALWAYS_BLOCKED: u16 = 36;
     pub const INVALID_ID: u16 = 41;
+    pub const INVALID_ARGUMENT: u16 = 48;
+    pub const DEVICE_NOT_READY: u16 = 52;
     pub const ENCODING: u16 = 58;
     pub const DISABLED: u16 = 69;
+    pub const SIM_FILE_NOT_FOUND: u16 = 80;
+    pub const ACCESS_DENIED: u16 = 82;
     pub const INCOMPATIBLE_STATE: u16 = 90;
     pub const NOT_SUPPORTED: u16 = 94;
+    pub const PIN_RESTRICTION: u16 = 104;
+    pub const PIN2_RESTRICTION: u16 = 105;
 }
 
 impl ResponseResult {
