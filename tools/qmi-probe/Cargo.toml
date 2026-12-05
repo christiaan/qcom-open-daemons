@@ -1,0 +1,15 @@
+[package]
+name = "qmi-probe"
+version = "0.1.0"
+description = "Test tool: query the modem's QMI services (DMS, UIM, NAS, LOC) without printing identifiers or positions."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qmi-probe"
+path = "src/main.rs"
+
+[dependencies]
+qmi = { path = "../../crates/qmi" }
+qrtr = { path = "../../crates/qrtr" }

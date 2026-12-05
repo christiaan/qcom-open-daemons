@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Test tool, installed only if a product lists it in PRODUCT_PACKAGES.
+
+rust_defaults {
+    name: "qmi_probe_defaults",
+    crate_name: "qmi_probe",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libqmi_rust",
+        "libqrtr_rust",
+    ],
+}
+
+rust_binary {
+    name: "qmi-probe",
+    defaults: ["qmi_probe_defaults"],
+    vendor: true,
+}
+
+rust_test_host {
+    name: "qmi-probe_test",
+    defaults: ["qmi_probe_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}

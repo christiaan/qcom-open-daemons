@@ -95,6 +95,24 @@ macro_rules! int_codec {
 
 int_codec!(u8, u16, u32, u64, i8, i16, i32, i64);
 
+macro_rules! float_codec {
+    ($($t:ty),*) => {$(
+        /// IEEE 754, little-endian (QMI `float`/`double`).
+        impl Encode for $t {
+            fn encode(&self, out: &mut Vec<u8>) {
+                self.to_bits().encode(out);
+            }
+        }
+        impl Decode for $t {
+            fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+                Ok(<$t>::from_bits(r.read()?))
+            }
+        }
+    )*};
+}
+
+float_codec!(f32, f64);
+
 /// One byte, 0 or 1 (QMI `boolean`/`uint8`). Any non-zero byte decodes as true.
 impl Encode for bool {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -214,6 +232,15 @@ impl<'a> Reader<'a> {
     pub fn prefixed_bytes(&mut self, prefix: LenPrefix) -> Result<&'a [u8], DecodeError> {
         let n = prefix.read(self)?;
         self.bytes(n)
+    }
+
+    /// Takes everything left as text: invalid UTF-8 replaced, trailing
+    /// NUL bytes dropped. For whole-TLV strings from the modem, which may
+    /// carry a terminator or a non-UTF-8 operator name.
+    pub fn lossy_string(&mut self) -> String {
+        let b = self.rest();
+        let end = b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+        String::from_utf8_lossy(&b[..end]).into_owned()
     }
 
     /// Reads a length-prefixed string (a string inside a struct).
@@ -392,6 +419,18 @@ mod tests {
                 0x12, 1, 0, 1,
             ]
         );
+    }
+
+    #[test]
+    fn floats_are_ieee_little_endian() {
+        let mut out = Vec::new();
+        1.5f32.encode(&mut out);
+        (-2.0f64).encode(&mut out);
+        assert_eq!(out, [0, 0, 0xc0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0xc0]);
+        let mut r = Reader::new(&out);
+        assert_eq!(r.read::<f32>(), Ok(1.5));
+        assert_eq!(r.read::<f64>(), Ok(-2.0));
+        r.finish().unwrap();
     }
 
     #[test]
