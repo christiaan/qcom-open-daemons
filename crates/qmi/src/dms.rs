@@ -12,6 +12,8 @@ use std::time::Duration;
 
 /// Message ids.
 pub mod msg {
+    /// Set Event Report request and the Event Report indication.
+    pub const EVENT_REPORT: u16 = 0x0001;
     pub const GET_REVISION: u16 = 0x0023;
     pub const GET_IDS: u16 = 0x0025;
     pub const GET_OPERATING_MODE: u16 = 0x002d;
@@ -93,6 +95,31 @@ impl OperatingMode {
     }
 }
 
+/// Event Report indication: the fields this crate reads. The modem sends
+/// it for the events enabled with [`set_event_report_request`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventReport {
+    /// TLV 0x14, one of [`operating_mode`].
+    pub operating_mode: Option<u8>,
+}
+
+impl EventReport {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        Ok(EventReport {
+            operating_mode: m.get(0x14)?,
+        })
+    }
+}
+
+/// Set Event Report request that turns operating mode reporting (TLV
+/// 0x14) on or off and leaves the other events as they are.
+pub fn set_event_report_request(operating_mode: bool) -> Vec<u8> {
+    TlvWriter::new()
+        .put(0x14, &operating_mode)
+        .finish()
+        .expect("one byte")
+}
+
 /// Set Operating Mode request.
 pub fn set_operating_mode_request(mode: u8) -> Vec<u8> {
     TlvWriter::new()
@@ -125,6 +152,21 @@ impl<T: Transport> Dms<T> {
     pub fn operating_mode(&mut self, timeout: Duration) -> Result<OperatingMode, Error> {
         let m = self.client.call(msg::GET_OPERATING_MODE, &[], timeout)?;
         Ok(OperatingMode::parse(&m)?)
+    }
+
+    /// Turns Event Report indications for operating mode changes on or
+    /// off; they arrive on the underlying [`crate::Client`].
+    pub fn set_event_report(
+        &mut self,
+        operating_mode: bool,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::EVENT_REPORT,
+            &set_event_report_request(operating_mode),
+            timeout,
+        )?;
+        Ok(())
     }
 
     /// Sets the operating mode: [`operating_mode::ONLINE`] turns the radio
@@ -187,6 +229,22 @@ mod tests {
             (msg::SET_OPERATING_MODE, vec![0x01, 1, 0, 0])
         );
         assert_eq!(sent_payload(&mock, 0), (msg::GET_REVISION, vec![]));
+    }
+
+    #[test]
+    fn event_report() {
+        assert_eq!(set_event_report_request(true), vec![0x14, 1, 0, 1]);
+        let m = parsed(
+            crate::MessageType::Indication,
+            msg::EVENT_REPORT,
+            &[0x15, 1, 0, 1, 0x14, 1, 0, 1],
+        );
+        assert_eq!(
+            EventReport::parse(&m).unwrap().operating_mode,
+            Some(operating_mode::LOW_POWER)
+        );
+        let m = parsed(crate::MessageType::Indication, msg::EVENT_REPORT, &[]);
+        assert_eq!(EventReport::parse(&m), Ok(EventReport::default()));
     }
 
     #[test]

@@ -12,7 +12,9 @@ modem boot chain uses Linaro's `qrtr`, `pd-mapper`, `rmtfs` and
 Status: early. Host-tested so far: `libs/mdmdetect`,
 `daemons/netmgrd` (milestone 1), and the `qmi` crate's typed clients for
 DMS, NAS, UIM, WMS and LOC with `tools/qmi-probe` (groundwork for a
-clean-room radio HAL and GNSS HAL, doha_android#191). Run on a phone:
+clean-room radio HAL and GNSS HAL, doha_android#191), and `crates/ril-core`,
+the radio HAL's state: QMI mapped to Android's radio AIDL types
+(doha_android#193; how the AIDL service will use it is in its README). Run on a phone:
 `crates/qseecom` (4.14 backend) through `tools/fpc-probe`, which loads
 the FPC fingerprint TA and reads its build info.
 
@@ -43,6 +45,8 @@ The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, client, server)
                   and typed clients for DMS, NAS, UIM, WMS and LOC
+crates/ril-core/  radio HAL state: QMI DMS, UIM and NAS mapped to Android's
+                  IRadioModem/IRadioSim/IRadioNetwork types, no I/O
 crates/qseecom/   QSEECom client: load TrustZone apps, send them commands
 daemons/<name>/   one directory per replacement daemon
 libs/<name>/      one directory per replacement vendor shared library
