@@ -275,6 +275,15 @@ impl TlvWriter {
         Self::default()
     }
 
+    /// A writer whose buffer holds `n` bytes before it grows, so a payload
+    /// with a secret isn't left behind in a smaller, freed buffer.
+    pub fn with_capacity(n: usize) -> Self {
+        TlvWriter {
+            buf: Vec::with_capacity(n),
+            err: None,
+        }
+    }
+
     /// Adds a TLV whose value `f` writes.
     pub fn put_with(
         &mut self,

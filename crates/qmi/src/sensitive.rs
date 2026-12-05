@@ -42,8 +42,9 @@ impl<T> fmt::Debug for Sensitive<T> {
 }
 
 /// Overwrites `buf` with zeros in a way the compiler can't drop as a dead
-/// store (the buffer is usually freed right after).
-pub(crate) fn wipe(buf: &mut [u8]) {
+/// store (the buffer is usually freed right after). For payloads that
+/// carried a PIN, once sent.
+pub fn wipe(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned, exclusive reference.
         unsafe { std::ptr::write_volatile(b, 0) };

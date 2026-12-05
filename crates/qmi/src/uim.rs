@@ -482,7 +482,10 @@ pub fn pin_request(
     pin_id: u8,
     op: PinOperation<'_>,
 ) -> Result<Sensitive<Vec<u8>>, EncodeError> {
-    let mut w = TlvWriter::new();
+    // Session TLV (3 + 2 + AID) and PIN TLV (3 + 1 + up to two
+    // length-prefixed codes of at most 8 digits), reserved up front so no
+    // copy of the codes is left in a buffer the writer outgrew.
+    let mut w = TlvWriter::with_capacity(5 + session.aid.len() + 4 + 2 * 9);
     w.put_with(0x01, |o| session.encode(o)).put_with(0x02, |o| {
         o.push(pin_id);
         match op {

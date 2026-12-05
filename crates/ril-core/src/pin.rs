@@ -74,7 +74,8 @@ impl PinRequest {
         self.operation().msg_id()
     }
 
-    /// The request payload (it holds the codes; wipe it after sending).
+    /// The request payload. It holds the codes: wipe it with
+    /// [`qmi::wipe`] after sending.
     pub fn payload(&self) -> Result<Sensitive<Vec<u8>>, qmi::EncodeError> {
         uim::pin_request(&self.session, self.pin_id, self.operation())
     }
@@ -111,18 +112,8 @@ pub fn plan(
         },
     };
     let aid = parse_hex(aid_hex).ok_or(bad)?;
-    let app = if aid.is_empty() {
-        card.index_gw_primary
-            .get()
-            .filter(|&(s, _)| s == slot)
-            .and_then(|_| card.app(card.index_gw_primary))
-    } else {
-        card.cards
-            .get(slot as usize)
-            .and_then(|c| c.applications.iter().find(|a| a.aid == aid))
-    };
-    let app = app.ok_or(radio_error::INVALID_SIM_STATE)?;
-    let session = sim::app_session(card, slot, &app.aid).ok_or(bad)?;
+    let (idx, app) = sim::find_app(card, slot, &aid).ok_or(radio_error::INVALID_SIM_STATE)?;
+    let session = sim::app_session_at(card, slot, idx).ok_or(bad)?;
     let pin_id = match which {
         Which::Pin1 if app.upin_replaces_pin1 => pin_id::UPIN,
         Which::Pin1 => pin_id::PIN1,

@@ -184,11 +184,10 @@ impl RilState {
                     } else {
                         self.card_gen = self.card_gen.wrapping_add(1);
                         self.iccid_requested = false;
-                        // The last card's name; the modem sends this one's.
-                        self.spn = None;
+                        self.forget_card_names();
                     }
                 } else {
-                    self.spn = None;
+                    self.forget_card_names();
                 }
                 self.card = Some(new);
                 self.refresh_registration();
@@ -217,11 +216,11 @@ impl RilState {
             Event::OperatorName(on) => {
                 // Only while a card is in: a late answer about a removed
                 // card would name the wrong operator.
-                if self.card_present() {
-                    self.spn = on
-                        .spn
-                        .map(|s| text::clean(&text::sim_alpha(&s.name)))
-                        .filter(|s| !s.is_empty());
+                // An indication without TLV 0x10 (sent for NITZ names, say)
+                // says nothing about the SPN: keep it.
+                if let (true, Some(spn)) = (self.card_present(), on.spn) {
+                    let name = text::clean(&text::sim_alpha(&spn.name));
+                    self.spn = (!name.is_empty()).then_some(name);
                     self.refresh_registration();
                 }
             }
@@ -237,9 +236,7 @@ impl RilState {
             Event::ModemGone => {
                 self.set_radio(RadioState::Unavailable);
                 self.card = None;
-                self.spn = None;
-                self.plmn_names = None;
-                self.plmn_name_asked = None;
+                self.forget_card_names();
             }
         }
 
@@ -294,6 +291,15 @@ impl RilState {
         if let Some(names) = names {
             network::fill_operator_names(&mut self.registration, &names);
         }
+    }
+
+    /// Drops the names that depend on the card: its SPN, and the modem's
+    /// PLMN names (they come from the card's EF OPL/PNN too), so that the
+    /// next card's are asked for.
+    fn forget_card_names(&mut self) {
+        self.spn = None;
+        self.plmn_names = None;
+        self.plmn_name_asked = None;
     }
 
     fn card_present(&self) -> bool {
@@ -818,8 +824,19 @@ mod tests {
         s.apply(event(service::NAS, &lte_on((204, 4, ""), roaming::ON)));
         assert_eq!(s.operator().unwrap().alpha_long, "");
 
-        // The card leaves: its SPN goes with it; a late Operator Name
-        // indication doesn't bring it back.
+        // An Operator Name indication without the SPN TLV keeps it.
+        assert_eq!(
+            s.apply(event(
+                service::NAS,
+                &ind(nas::msg::OPERATOR_NAME, &[0x13, 1, 0, b'X'])
+            )),
+            vec![]
+        );
+        assert_eq!(s.service_provider_name(), Some("Test SPN"));
+
+        // The card leaves: its SPN and the PLMN names go with it (the next
+        // card's are asked for); a late Operator Name indication doesn't
+        // bring them back.
         s.apply(event(
             service::UIM,
             &card_status_msg(
@@ -831,5 +848,9 @@ mod tests {
         assert_eq!(s.service_provider_name(), None);
         s.apply(event(service::NAS, &operator_name_ind(b"Old")));
         assert_eq!(s.service_provider_name(), None);
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF)));
+        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20416");
     }
 }

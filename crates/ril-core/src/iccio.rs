@@ -115,15 +115,17 @@ pub fn plan(io: &IccIo, card: &uim::CardStatus, slot: u8) -> Result<FileRequest,
     let bad = radio_error::INVALID_ARGUMENTS;
     let file_id = u16::try_from(io.file_id).map_err(|_| bad)?;
     let p = |v: i32| u8::try_from(v).map_err(|_| bad);
-    let (p1, p2, p3) = (p(io.p1)?, p(io.p2)?, p(io.p3)?);
+    let (p1, p2) = (p(io.p1)?, p(io.p2)?);
     let op = match io.command {
+        // Android's IccFileHandler asks for a whole transparent file in
+        // one READ BINARY, with P3 = its size, which can pass 255.
         command::READ_BINARY => FileOp::ReadBinary {
             offset: u16::from_be_bytes([p1, p2]),
-            length: p3 as u16,
+            length: u16::try_from(io.p3).map_err(|_| bad)?,
         },
         command::READ_RECORD if io.p2 == RECORD_ABSOLUTE && p1 != 0 => FileOp::ReadRecord {
             record: p1 as u16,
-            length: p3 as u16,
+            length: p(io.p3)? as u16,
         },
         // Next/previous record modes need the card's record pointer.
         command::READ_RECORD => return Err(radio_error::REQUEST_NOT_SUPPORTED),
@@ -144,21 +146,13 @@ pub fn plan(io: &IccIo, card: &uim::CardStatus, slot: u8) -> Result<FileRequest,
 /// bytes).
 pub fn imsi_request(card: &uim::CardStatus, slot: u8, aid_hex: &str) -> Result<FileRequest, i32> {
     let aid = parse_hex(aid_hex).ok_or(radio_error::INVALID_ARGUMENTS)?;
-    let c = card
-        .cards
-        .get(slot as usize)
-        .ok_or(radio_error::INVALID_SIM_STATE)?;
-    // An empty AID is the primary GW application (a SIM has no AID).
-    let app = if aid.is_empty() {
-        card.app(card.index_gw_primary)
-            .filter(|_| card.index_gw_primary.get().map(|(s, _)| s) == Some(slot))
-    } else {
-        c.applications.iter().find(|a| a.aid == aid)
-    };
-    let app = app.ok_or(radio_error::INVALID_ARGUMENTS)?;
+    if card.cards.get(slot as usize).is_none() {
+        return Err(radio_error::INVALID_SIM_STATE);
+    }
+    let (idx, app) = sim::find_app(card, slot, &aid).ok_or(radio_error::INVALID_ARGUMENTS)?;
     let file =
         files::app_file(app.app_type, files::EF_IMSI).ok_or(radio_error::REQUEST_NOT_SUPPORTED)?;
-    let session = sim::app_session(card, slot, &app.aid).ok_or(radio_error::INVALID_ARGUMENTS)?;
+    let session = sim::app_session_at(card, slot, idx).ok_or(radio_error::INVALID_ARGUMENTS)?;
     Ok(FileRequest {
         session,
         file,
@@ -215,13 +209,19 @@ pub fn result(op: FileOp, m: &Message) -> (i32, IccIoResult) {
             },
         )
     };
+    // Status words that report success (ISO 7816-4 normal processing):
+    // with a QMI failure they don't describe what went wrong.
+    let normal = |c: &uim::CardResult| matches!(c.sw1, 0x90 | 0x91 | 0x9e | 0x9f);
+    let sim_err = (radio_error::SIM_ERR, IccIoResult::default());
     match (res.is_success(), card) {
+        // GET RESPONSE needs the attributes to answer anything.
+        (true, _) if op == FileOp::GetResponse && data.is_none() => sim_err,
         (true, Some(c)) => ok(c.sw1, c.sw2, data),
         (true, None) => ok(0x90, 0x00, data),
-        (false, Some(c)) => ok(c.sw1, c.sw2, None),
-        (false, None) => failure_status(res)
+        (false, Some(c)) if !normal(&c) => ok(c.sw1, c.sw2, None),
+        (false, _) => failure_status(res)
             .map(|(sw1, sw2)| ok(sw1, sw2, None))
-            .unwrap_or((radio_error::SIM_ERR, IccIoResult::default())),
+            .unwrap_or(sim_err),
     }
 }
 
@@ -413,8 +413,32 @@ mod tests {
             radio_error::INVALID_ARGUMENTS
         );
         assert_eq!(
-            e(io(command::READ_BINARY, 0x6f07, "3F00", (0, 0, 256), "")),
+            e(io(command::READ_BINARY, 0x6f07, "3F00", (0, 0, 65536), "")),
             radio_error::INVALID_ARGUMENTS
+        );
+        assert_eq!(
+            e(io(
+                command::READ_RECORD,
+                0x6f3a,
+                "3F007F10",
+                (1, 4, 256),
+                ""
+            )),
+            radio_error::INVALID_ARGUMENTS
+        );
+        // A transparent file over 255 bytes is read whole.
+        assert_eq!(
+            plan(
+                &io(command::READ_BINARY, 0x6f61, "3F007FFF", (0, 0, 300), ""),
+                &c,
+                0
+            )
+            .unwrap()
+            .op,
+            FileOp::ReadBinary {
+                offset: 0,
+                length: 300
+            }
         );
         assert_eq!(
             e(io(command::UPDATE_BINARY, 0x6f07, "3F00", (0, 0, 1), "")),
@@ -471,6 +495,15 @@ mod tests {
         assert_eq!(result(op, &m).1.sw1, 0x6a);
         let m = response(ResponseResult::failure(error_code::INTERNAL), &[]);
         assert_eq!(result(op, &m).0, radio_error::SIM_ERR);
+        // A QMI failure with "success" status words isn't a success.
+        let m = response(
+            ResponseResult::failure(error_code::DEVICE_NOT_READY),
+            &[0x10, 2, 0, 0x90, 0x00],
+        );
+        assert_eq!(result(op, &m).0, radio_error::SIM_ERR);
+        // GET RESPONSE without attributes.
+        let m = response(ResponseResult::SUCCESS, &[0x10, 2, 0, 0x90, 0x00]);
+        assert_eq!(result(FileOp::GetResponse, &m).0, radio_error::SIM_ERR);
         // Malformed.
         let m = response(ResponseResult::SUCCESS, &[0x11, 1, 0, 9]);
         assert_eq!(result(op, &m).0, radio_error::INTERNAL_ERR);

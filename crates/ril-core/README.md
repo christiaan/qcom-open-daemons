@@ -66,7 +66,9 @@ Mapping choices worth knowing:
 - Operator names: the serving system's description first; without one,
   the modem's name for that PLMN (NAS Get PLMN Name, which looks at the
   SIM's EF OPL/PNN, NITZ and its own table); without that, on the home
-  network only, the SIM's service provider name. Android combines the
+  network only, the SIM's service provider name. A card change or
+  removal drops the SPN and the PLMN names (they come from the card's
+  EF OPL/PNN too) and asks again. Android combines the
   SPN with `getOperator` itself following EF SPN's display rules, so
   roaming never shows the SPN as the network name. Name codings: GSM
   7-bit packed (TS 23.038/24.008) or UCS-2; UCS-2 is taken as
@@ -95,9 +97,12 @@ and the binder objects; this crate is its model.
      `nas.config_signal_info(&startup::signal_thresholds())`,
      `nas.serving_system()` → `Event::ServingSystem`,
      `nas.signal_info()` → `Event::SignalInfo`,
-     `nas.operator_name()` → `Event::OperatorName` (again when the card's
-     application turns ready; Operator Name indications are applied
-     when they come).
+     `nas.operator_name()` → `Event::OperatorName`, and again each time
+     the card's subscription application turns ready (the modem reads
+     EF SPN then). NAS Register Indications has no field for Operator
+     Name indications in libqmi's definitions, so whether doha's modem
+     sends them unasked is open; when one comes it is applied (one
+     without the SPN TLV keeps the SPN).
    After every `RadioStateChanged(On)`, ask NAS again for the serving
    system and signal.
 2. **Indications**: for each QMI indication,
@@ -125,11 +130,13 @@ and the binder objects; this crate is its model.
 5. **SIM requests** that don't change the state: `iccIoForApp` →
    `iccio::plan(&io, card, slot)`, send `req.payload()` with
    `Client::request` (not `call`: failures carry the card's status
-   words), answer with `iccio::result(req.op, &resp)`;
+   words), answer with `iccio::result(req.op, &resp)` (a QMI failure
+   with "normal" status words, 90/91/9E/9F, is `SIM_ERR`, not a read of
+   nothing);
    `getImsiForApp` → `iccio::imsi_request` / `imsi_result`; the PIN
    requests → `pin::plan(card, slot, aid, Which::Pin1/Pin2, Action::...)`,
-   send `req.msg_id()` with `req.payload()`, answer with
-   `pin::result(&req, &resp)`. `card` is the last `uim::CardStatus`
+   send `req.msg_id()` with `req.payload()` and wipe the payload with
+   `qmi::wipe` after sending, answer with `pin::result(&req, &resp)`. `card` is the last `uim::CardStatus`
    (the service keeps it next to the state). A refused plan is answered
    at once with its `RadioError`. After a successful PIN request the
    modem sends a Card Status indication, which updates `getIccCardStatus`.

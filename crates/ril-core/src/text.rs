@@ -62,10 +62,16 @@ pub fn gsm7(septets: impl IntoIterator<Item = u8>) -> String {
 /// 6.1.2.1). `spare_bits` is the number of unused bits at the end of the
 /// last octet (TS 24.008 Network Name IE); the character count follows
 /// from it.
+///
+/// QMI sends 0 when the spare bit count is unknown. A name of 7n
+/// characters in 7n octets (7 spare bits) would then decode with one
+/// character too many from the fill: '@' (zero bits) or CR (TS 23.038
+/// 6.1.2.3.1's fill for exactly this case). Such a last septet is
+/// dropped.
 pub fn gsm7_packed(bytes: &[u8], spare_bits: u8) -> String {
     let bits = (bytes.len() * 8).saturating_sub(spare_bits as usize & 7);
-    let n = bits / 7;
-    gsm7((0..n).map(|i| {
+    let mut n = bits / 7;
+    let septet = |i: usize| {
         let bit = i * 7;
         let (byte, shift) = (bit / 8, bit % 8);
         let lo = bytes[byte] as u16 >> shift;
@@ -73,7 +79,11 @@ pub fn gsm7_packed(bytes: &[u8], spare_bits: u8) -> String {
             .get(byte + 1)
             .map_or(0, |&b| (b as u16) << (8 - shift));
         ((lo | hi) & 0x7f) as u8
-    }))
+    };
+    if spare_bits == 0 && n > 0 && bits.is_multiple_of(7) && matches!(septet(n - 1), 0x00 | 0x0d) {
+        n -= 1;
+    }
+    gsm7((0..n).map(septet))
 }
 
 /// UCS-2 code units, big- or little-endian; a trailing odd byte is
@@ -184,6 +194,14 @@ mod tests {
         assert_eq!(gsm7_packed(&eight, 0), "AAAAAAAA");
         assert_eq!(gsm7_packed(&[], 0), "");
         assert_eq!(gsm7_packed(&[0x41], 1), "A");
+        // 7 characters in 7 octets with the spare count unknown (0): no
+        // '@' from the fill.
+        let seven = [0xc1, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x01];
+        assert_eq!(gsm7_packed(&seven, 0), "AAAAAAA");
+        assert_eq!(gsm7_packed(&seven, 7), "AAAAAAA");
+        // With the CR fill instead.
+        let seven_cr = [0xc1, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x1b];
+        assert_eq!(gsm7_packed(&seven_cr, 0), "AAAAAAA");
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub use message::{
     error_code, result_code, Header, Message, MessageType, ResponseResult, HEADER_LEN,
     MAX_MESSAGE_LEN, RESULT_TLV,
 };
-pub use sensitive::Sensitive;
+pub use sensitive::{wipe, Sensitive};
 pub use server::{Event, Server};
 pub use tlv::{Decode, Encode, LenPrefix, Reader, TlvWriter};
 pub use transport::Transport;
