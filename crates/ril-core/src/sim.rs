@@ -186,7 +186,78 @@ pub fn iccid_from_ef(ef: &[u8]) -> Option<Sensitive<String>> {
     (!s.is_empty()).then(|| Sensitive::new(s))
 }
 
-fn hex_upper(bytes: &[u8]) -> String {
+/// The UIM session for the application `aid` on card `slot`: the
+/// provisioning session if the application is the primary or secondary
+/// GW or 1x one (what the modem uses for service), else a non-provisioning
+/// session naming it by AID. `None` if no application on the card has
+/// that AID (or `slot` has no non-provisioning session type).
+///
+/// An empty `aid` is up to the caller: a card session for card-level
+/// files ([`card_session`]), the primary application for PIN requests.
+pub fn app_session(qmi: &uim::CardStatus, slot: u8, aid: &[u8]) -> Option<uim::Session> {
+    let card = qmi.cards.get(slot as usize)?;
+    let idx = card.applications.iter().position(|a| a.aid == aid)?;
+    app_session_at(qmi, slot, idx)
+}
+
+/// [`app_session`] for the application at index `idx` of card `slot`
+/// (AIDs needn't be unique: SIM and RUIM applications have none).
+pub fn app_session_at(qmi: &uim::CardStatus, slot: u8, idx: usize) -> Option<uim::Session> {
+    use uim::session_type::*;
+    let app = qmi.cards.get(slot as usize)?.applications.get(idx)?;
+    for (index, session) in [
+        (qmi.index_gw_primary, PRIMARY_GW_PROVISIONING),
+        (qmi.index_1x_primary, PRIMARY_1X_PROVISIONING),
+        (qmi.index_gw_secondary, SECONDARY_GW_PROVISIONING),
+        (qmi.index_1x_secondary, SECONDARY_1X_PROVISIONING),
+    ] {
+        if index.get() == Some((slot, idx as u8)) {
+            return Some(uim::Session::new(session));
+        }
+    }
+    Some(uim::Session {
+        session_type: nonprovisioning(slot)?,
+        aid: app.aid.clone(),
+    })
+}
+
+/// The application a request with `aid` addresses on card `slot`, with
+/// its index: the one with that AID, or for an empty AID the primary GW
+/// application if it is on this card (a SIM's application has no AID).
+pub fn find_app<'a>(
+    qmi: &'a uim::CardStatus,
+    slot: u8,
+    aid: &[u8],
+) -> Option<(usize, &'a uim::Application)> {
+    let card = qmi.cards.get(slot as usize)?;
+    let idx = if aid.is_empty() {
+        let (s, i) = qmi.index_gw_primary.get()?;
+        (s == slot).then_some(i as usize)?
+    } else {
+        card.applications.iter().position(|a| a.aid == aid)?
+    };
+    Some((idx, card.applications.get(idx)?))
+}
+
+/// The session for files of the card itself (under the MF, not in an
+/// application), e.g. EF ICCID.
+pub fn card_session(slot: u8) -> Option<uim::Session> {
+    uim::session_type::card(slot).map(uim::Session::new)
+}
+
+/// Bytes from hex as Android passes AIDs and paths (either case); `None`
+/// for an odd length or a non-hex character.
+pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub(crate) fn hex_upper(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -446,5 +517,49 @@ pub(crate) mod tests {
             Some(iccid),
         );
         assert!(!format!("{c:?}").contains("8931"));
+    }
+
+    #[test]
+    fn sessions_for_aidless_apps() {
+        // RUIM (1x primary) and SIM (GW primary), neither with an AID.
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x0001u16.to_le_bytes()); // GW primary: app 1
+        v.extend_from_slice(&0x0000u16.to_le_bytes()); // 1x primary: app 0
+        v.extend_from_slice(&[
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            1,
+            card_state::PRESENT,
+            0,
+            0,
+            0,
+            0,
+            2,
+        ]);
+        v.extend(app_bytes(app_type::RUIM, app_state::READY, (2, 0), &[], 0));
+        v.extend(app_bytes(app_type::SIM, app_state::READY, (2, 0), &[], 0));
+        let mut tlvs = vec![0x10, v.len() as u8, 0];
+        tlvs.extend_from_slice(&v);
+        let m = Message::new(MessageType::Response, 1, uim::msg::GET_CARD_STATUS, tlvs).unwrap();
+        let s = parse(&m);
+        let (idx, app) = find_app(&s, 0, &[]).unwrap();
+        assert_eq!((idx, app.app_type), (1, app_type::SIM));
+        assert_eq!(
+            app_session_at(&s, 0, idx),
+            Some(uim::Session::new(
+                uim::session_type::PRIMARY_GW_PROVISIONING
+            ))
+        );
+        assert_eq!(
+            app_session_at(&s, 0, 0),
+            Some(uim::Session::new(
+                uim::session_type::PRIMARY_1X_PROVISIONING
+            ))
+        );
+        assert_eq!(find_app(&s, 1, &[]), None);
+        assert_eq!(parse_hex("a0Ff"), Some(vec![0xa0, 0xff]));
+        assert_eq!(parse_hex("+1"), None);
     }
 }

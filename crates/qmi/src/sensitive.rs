@@ -41,6 +41,17 @@ impl<T> fmt::Debug for Sensitive<T> {
     }
 }
 
+/// Overwrites `buf` with zeros in a way the compiler can't drop as a dead
+/// store (the buffer is usually freed right after). For payloads that
+/// carried a PIN, once sent.
+pub fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -125,12 +125,25 @@ pub(crate) mod testutil {
         mock
     }
 
+    /// A mock answering every request with `result` and `tlvs`, for
+    /// failures that carry data (a wrong PIN's retries, a card's status
+    /// words).
+    pub fn answering(result: ResponseResult, tlvs: Vec<u8>) -> Mock {
+        let mock = Mock::default();
+        mock.respond_with(move |_, req| {
+            let h = Header::decode(req).unwrap();
+            vec![(SERVER, response_with(result, h.txn_id, h.msg_id, &tlvs))]
+        });
+        mock
+    }
+
     /// A success response: result TLV, then `tlvs`.
     pub fn response(txn: u16, id: u16, tlvs: &[u8]) -> Vec<u8> {
-        let mut p = TlvWriter::new()
-            .put(RESULT_TLV, &ResponseResult::SUCCESS)
-            .finish()
-            .unwrap();
+        response_with(ResponseResult::SUCCESS, txn, id, tlvs)
+    }
+
+    pub fn response_with(result: ResponseResult, txn: u16, id: u16, tlvs: &[u8]) -> Vec<u8> {
+        let mut p = TlvWriter::new().put(RESULT_TLV, &result).finish().unwrap();
         p.extend_from_slice(tlvs);
         Message::new(MessageType::Response, txn, id, p)
             .unwrap()

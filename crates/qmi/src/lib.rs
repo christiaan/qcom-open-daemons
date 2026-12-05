@@ -19,12 +19,15 @@
 //!
 //! - Typed clients for the modem services a RIL and a GNSS HAL need:
 //!   [`dms::Dms`] (revision, ids, operating mode), [`nas::Nas`] (serving
-//!   system, signal, their indications), [`uim::Uim`] (card status),
+//!   system, signal, operator names, their indications), [`uim::Uim`]
+//!   (card status, SIM file reads, PIN verify/unblock/change),
 //!   [`wms::Wms`] (raw SMS send, read, event report, ack) and [`loc::Loc`]
 //!   (GNSS session, NMEA, satellites, position). Each module also has the
 //!   request encoders and response/indication parsers on their own, and
-//!   [`service`] has the service numbers. Identifiers, PDUs, cell ids and
-//!   positions decode to [`Sensitive`], whose `Debug` hides the value.
+//!   [`service`] has the service numbers. Identifiers, PDUs, SIM file
+//!   contents, cell ids and positions decode to [`Sensitive`], whose
+//!   `Debug` hides the value; PINs and PUKs exist only as [`uim::Pin`],
+//!   which prints nothing.
 //!
 //! Both are blocking with timeouts and generic over a [`Transport`], which
 //! [`qrtr::Socket`] implements on Linux and Android. The socket's fd can be
@@ -70,7 +73,7 @@ pub use message::{
     error_code, result_code, Header, Message, MessageType, ResponseResult, HEADER_LEN,
     MAX_MESSAGE_LEN, RESULT_TLV,
 };
-pub use sensitive::Sensitive;
+pub use sensitive::{wipe, Sensitive};
 pub use server::{Event, Server};
 pub use tlv::{Decode, Encode, LenPrefix, Reader, TlvWriter};
 pub use transport::Transport;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! QMI NAS (Network Access Service, 0x03): registration (serving system),
-//! signal strength and their indications.
+//! signal strength, operator names and their indications.
 //!
 //! Message and TLV ids from libqmi's `data/qmi-service-nas.json`; enum
 //! values from libqmi's published API documentation. The Serving System
@@ -11,7 +11,9 @@
 
 use crate::service::typed_client;
 use crate::tlv::{LenPrefix, Reader};
-use crate::{Decode, DecodeError, Error, Message, MessageType, Sensitive, TlvWriter, Transport};
+use crate::{
+    Decode, DecodeError, Encode, Error, Message, MessageType, Sensitive, TlvWriter, Transport,
+};
 use std::time::Duration;
 
 /// Message ids.
@@ -19,6 +21,10 @@ pub mod msg {
     pub const REGISTER_INDICATIONS: u16 = 0x0003;
     /// Request, response and the indication share the id.
     pub const SERVING_SYSTEM: u16 = 0x0024;
+    pub const GET_OPERATOR_NAME: u16 = 0x0039;
+    /// Indication.
+    pub const OPERATOR_NAME: u16 = 0x003a;
+    pub const GET_PLMN_NAME: u16 = 0x0044;
     pub const GET_SIGNAL_INFO: u16 = 0x004f;
     pub const CONFIG_SIGNAL_INFO: u16 = 0x0050;
     /// Indication.
@@ -385,6 +391,162 @@ impl SignalInfo {
     }
 }
 
+/// `QmiNasNetworkDescriptionEncoding`: how an [`EncodedName`]'s bytes are
+/// coded.
+pub mod name_encoding {
+    pub const UNSPECIFIED: u8 = 0x00;
+    pub const ASCII7: u8 = 0x01;
+    /// UCS-2 (libqmi documents the Operator Name TLVs' UCS-2 as
+    /// little-endian).
+    pub const UNICODE: u8 = 0x04;
+    /// The GSM 7-bit default alphabet (3GPP TS 23.038).
+    pub const GSM: u8 = 0x09;
+}
+
+/// `QmiNasNetworkNameDisplayCondition` bits of [`ServiceProviderName`]
+/// (the first byte of EF SPN, 3GPP TS 31.102 section 4.2.12).
+pub mod spn_display {
+    /// Show the registered PLMN's name on the home network too.
+    pub const PLMN_IF_HOME: u8 = 1 << 0;
+    /// Don't require the SPN while roaming.
+    pub const SPN_NOT_REQUIRED_IF_ROAMING: u8 = 1 << 1;
+}
+
+/// A name in some coding, as the modem sends it. Operator names describe
+/// the network, not the user: not [`Sensitive`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EncodedName {
+    /// [`name_encoding`].
+    pub encoding: u8,
+    /// For packed GSM 7-bit names: the unused bits in the last byte
+    /// (3GPP TS 24.008 Network Name IE); 0 otherwise.
+    pub spare_bits: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// TLV 0x10 of Get Operator Name / the Operator Name indication: the SIM's
+/// service provider name (EF SPN), as the modem read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceProviderName {
+    /// [`spn_display`] bits.
+    pub display_condition: u8,
+    /// The name bytes, coded as in EF SPN (SIM alphabet, ETSI TS 102 221
+    /// annex A).
+    pub name: Vec<u8>,
+}
+
+/// Get Operator Name response or Operator Name indication (same TLV ids).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperatorName {
+    /// TLV 0x10.
+    pub spn: Option<ServiceProviderName>,
+    /// TLV 0x13: the operator name string (ONS, from the SIM's EF ONS on
+    /// some cards); decoded lossily.
+    pub string_name: Option<String>,
+    /// TLV 0x14: the names the network sent in its NITZ message, long
+    /// then short.
+    pub nitz: Option<(EncodedName, EncodedName)>,
+}
+
+impl OperatorName {
+    /// Parses a Get Operator Name response or an Operator Name
+    /// indication. A TLV that doesn't decode is left out (the other names
+    /// still help).
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        fn opt<T>(r: Result<Option<T>, DecodeError>) -> Option<T> {
+            r.ok().flatten()
+        }
+        Ok(OperatorName {
+            spn: opt(m.decode_tlv(0x10, |r| {
+                Ok(ServiceProviderName {
+                    display_condition: r.read()?,
+                    name: r.prefixed_bytes(LenPrefix::U8)?.to_vec(),
+                })
+            })),
+            string_name: m.decode_tlv(0x13, |r| Ok(r.lossy_string()))?,
+            nitz: opt(m.decode_tlv(0x14, |r| {
+                // `QmiNasPlmnEncodingScheme`: 0 packed GSM, 1 UCS-2 LE.
+                let encoding = match r.read::<u8>()? {
+                    0 => name_encoding::GSM,
+                    1 => name_encoding::UNICODE,
+                    _ => name_encoding::UNSPECIFIED,
+                };
+                let _country_initials: u8 = r.read()?;
+                let long_spare: u8 = r.read()?;
+                let short_spare: u8 = r.read()?;
+                let long = r.prefixed_bytes(LenPrefix::U8)?.to_vec();
+                let short = r.prefixed_bytes(LenPrefix::U8)?.to_vec();
+                Ok((
+                    EncodedName {
+                        encoding,
+                        spare_bits: long_spare,
+                        bytes: long,
+                    },
+                    EncodedName {
+                        encoding,
+                        spare_bits: short_spare,
+                        bytes: short,
+                    },
+                ))
+            })),
+        })
+    }
+}
+
+/// TLV 0x10 of the Get PLMN Name response (3GPP EONS name): the names the
+/// modem found for a PLMN, from the SIM (EF OPL/PNN), the network or its
+/// static table.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlmnName {
+    pub spn: EncodedName,
+    pub short: EncodedName,
+    pub long: EncodedName,
+}
+
+impl PlmnName {
+    /// From a Get PLMN Name response; `None` if TLV 0x10 is absent.
+    pub fn parse(m: &Message) -> Result<Option<Self>, DecodeError> {
+        m.decode_tlv(0x10, |r| {
+            let spn = EncodedName {
+                encoding: r.read()?,
+                spare_bits: 0,
+                bytes: r.prefixed_bytes(LenPrefix::U8)?.to_vec(),
+            };
+            let name = |r: &mut Reader<'_>| -> Result<EncodedName, DecodeError> {
+                let encoding = r.read()?;
+                let _country_initials: u8 = r.read()?;
+                let spare_bits = r.read()?;
+                Ok(EncodedName {
+                    encoding,
+                    spare_bits,
+                    bytes: r.prefixed_bytes(LenPrefix::U8)?.to_vec(),
+                })
+            };
+            let short = name(r)?;
+            let long = name(r)?;
+            Ok(PlmnName { spn, short, long })
+        })
+    }
+}
+
+/// Get PLMN Name request for `mcc`/`mnc`. `mnc_three_digits` (the serving
+/// system's PCS-digit flag) is sent when known. Asks for the name even
+/// where the SIM's display rules wouldn't show it (TLV 0x12): Android
+/// applies those rules itself.
+pub fn plmn_name_request(mcc: u16, mnc: u16, mnc_three_digits: Option<bool>) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put_with(0x01, |o| {
+        mcc.encode(o);
+        mnc.encode(o);
+        Ok(())
+    });
+    if let Some(pcs) = mnc_three_digits {
+        w.put(0x11, &pcs);
+    }
+    w.put(0x12, &true);
+    w.finish().expect("small fixed-size TLVs")
+}
+
 typed_client!(
     /// NAS client. Indications ([`msg::SERVING_SYSTEM`],
     /// [`msg::SIGNAL_INFO`]) arrive on the underlying [`crate::Client`]
@@ -423,6 +585,25 @@ impl<T: Transport> Nas<T> {
     pub fn signal_info(&mut self, timeout: Duration) -> Result<SignalInfo, Error> {
         let m = self.client.call(msg::GET_SIGNAL_INFO, &[], timeout)?;
         Ok(SignalInfo::parse(&m)?)
+    }
+
+    pub fn operator_name(&mut self, timeout: Duration) -> Result<OperatorName, Error> {
+        let m = self.client.call(msg::GET_OPERATOR_NAME, &[], timeout)?;
+        Ok(OperatorName::parse(&m)?)
+    }
+
+    /// The modem's names for a PLMN (see [`plmn_name_request`]); `None`
+    /// when it has none.
+    pub fn plmn_name(
+        &mut self,
+        mcc: u16,
+        mnc: u16,
+        mnc_three_digits: Option<bool>,
+        timeout: Duration,
+    ) -> Result<Option<PlmnName>, Error> {
+        let req = plmn_name_request(mcc, mnc, mnc_three_digits);
+        let m = self.client.call(msg::GET_PLMN_NAME, &req, timeout)?;
+        Ok(PlmnName::parse(&m)?)
     }
 }
 
@@ -612,5 +793,83 @@ mod tests {
             sent_payload(&mock, 0),
             (msg::REGISTER_INDICATIONS, reg.encode())
         );
+    }
+
+    #[test]
+    fn operator_name() {
+        let mut tlvs = vec![0x10, 6, 0, spn_display::PLMN_IF_HOME, 4];
+        tlvs.extend_from_slice(b"Test");
+        tlvs.extend_from_slice(&[0x13, 4, 0]);
+        tlvs.extend_from_slice(b"ONS\0");
+        // NITZ: UCS-2 LE, long "AB", short "A".
+        tlvs.extend_from_slice(&[0x14, 12, 0, 1, 0, 0, 0, 4, b'A', 0, b'B', 0, 2, b'A', 0]);
+        let mock = service(vec![(msg::GET_OPERATOR_NAME, tlvs.clone(), vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        let on = nas.operator_name(T).unwrap();
+        assert_eq!(
+            on.spn,
+            Some(ServiceProviderName {
+                display_condition: 1,
+                name: b"Test".to_vec()
+            })
+        );
+        assert_eq!(on.string_name.as_deref(), Some("ONS"));
+        let (long, short) = on.nitz.clone().unwrap();
+        assert_eq!(long.encoding, name_encoding::UNICODE);
+        assert_eq!(long.bytes, [b'A', 0, b'B', 0]);
+        assert_eq!(short.bytes, [b'A', 0]);
+        // The indication has the same layout.
+        let m = parsed(MessageType::Indication, msg::OPERATOR_NAME, &tlvs);
+        assert_eq!(OperatorName::parse(&m).unwrap(), on);
+        // A broken SPN TLV is dropped, the rest kept.
+        let m = parsed(
+            MessageType::Indication,
+            msg::OPERATOR_NAME,
+            &[0x10, 2, 0, 0, 5, 0x13, 1, 0, b'X'],
+        );
+        let on = OperatorName::parse(&m).unwrap();
+        assert_eq!((on.spn, on.string_name.as_deref()), (None, Some("X")));
+    }
+
+    #[test]
+    fn plmn_name() {
+        assert_eq!(
+            plmn_name_request(204, 8, Some(false)),
+            [0x01, 4, 0, 0xcc, 0, 8, 0, 0x11, 1, 0, 0, 0x12, 1, 0, 1]
+        );
+        assert_eq!(plmn_name_request(310, 260, None)[7..], [0x12, 1, 0, 1]);
+        let mut v = vec![
+            name_encoding::ASCII7,
+            0, // no SPN
+            name_encoding::GSM,
+            0,
+            0,
+            1,
+            0x41, // short "A", packed
+            name_encoding::ASCII7,
+            0,
+            0,
+            4,
+        ];
+        v.extend_from_slice(b"Long");
+        let mut tlvs = vec![0x10, v.len() as u8, 0];
+        tlvs.extend_from_slice(&v);
+        let mock = service(vec![(msg::GET_PLMN_NAME, tlvs, vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        let n = nas.plmn_name(204, 8, Some(false), T).unwrap().unwrap();
+        assert_eq!(n.spn.bytes, Vec::<u8>::new());
+        assert_eq!(
+            n.short,
+            EncodedName {
+                encoding: name_encoding::GSM,
+                spare_bits: 0,
+                bytes: vec![0x41]
+            }
+        );
+        assert_eq!(n.long.bytes, b"Long");
+        // No names: no TLV 0x10.
+        let mock = service(vec![(msg::GET_PLMN_NAME, vec![], vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        assert_eq!(nas.plmn_name(1, 1, None, T).unwrap(), None);
     }
 }

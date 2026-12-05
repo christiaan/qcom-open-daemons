@@ -14,7 +14,8 @@ Status: early. Host-tested so far: `libs/mdmdetect`,
 DMS, NAS, UIM, WMS and LOC with `tools/qmi-probe` (groundwork for a
 clean-room radio HAL and GNSS HAL, doha_android#191), and `crates/ril-core`,
 the radio HAL's state: QMI mapped to Android's radio AIDL types
-(doha_android#193; how the AIDL service will use it is in its README), and
+(doha_android#193), with SIM file reads, PIN requests and operator names
+(doha_android#200; how the AIDL service will use it is in its README), and
 `crates/gnss-core`, the GNSS HAL's state: QMI LOC sessions and reports
 mapped to Android's GNSS AIDL types (doha_android#196; same kind of
 README). Run on a phone:
@@ -48,8 +49,10 @@ The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, client, server)
                   and typed clients for DMS, NAS, UIM, WMS and LOC
+                  (UIM: card status, file reads, PIN operations)
 crates/ril-core/  radio HAL state: QMI DMS, UIM and NAS mapped to Android's
-                  IRadioModem/IRadioSim/IRadioNetwork types, no I/O
+                  IRadioModem/IRadioSim/IRadioNetwork types, SIM I/O and
+                  PIN request mapping, no I/O of its own
 crates/gnss-core/ GNSS HAL state: QMI LOC sessions, fixes, satellites and
                   NMEA mapped to Android's android.hardware.gnss types
 crates/qseecom/   QSEECom client: load TrustZone apps, send them commands

@@ -4,8 +4,8 @@
 //! that change it.
 
 use crate::aidl::{card, CardStatus, OperatorInfo, RadioState, RegStateResult, SignalStrength};
-use crate::network::{self, Registration};
-use crate::{modem, sim};
+use crate::network::{self, NetworkNames, Registration};
+use crate::{modem, sim, text};
 use qmi::{dms, nas, service, uim, DecodeError, Message, MessageType, Sensitive};
 
 /// What changed the state: a QMI indication, a response to one of the
@@ -28,6 +28,14 @@ pub enum Event {
     /// NAS Get Signal Info response or Signal Info indication. Ignored
     /// while the radio isn't on.
     SignalInfo(nas::SignalInfo),
+    /// NAS Get Operator Name response or Operator Name indication: the
+    /// SIM's service provider name, as the modem read it.
+    OperatorName(nas::OperatorName),
+    /// The NAS Get PLMN Name response to a
+    /// [`RilState::take_plmn_name_request`], with the request's
+    /// [`PlmnNameRequest::numeric`]; `None` if the request failed or the
+    /// response had no TLV 0x10.
+    PlmnName(String, Option<nas::PlmnName>),
     /// The modem's QMI services left (QRTR `DEL_SERVER`, a modem restart).
     /// The service reconnects and replays the start-up queries
     /// ([`crate::startup`]) when they come back.
@@ -53,6 +61,9 @@ impl Event {
             }
             (service::NAS, nas::msg::SIGNAL_INFO) => {
                 Some(Event::SignalInfo(nas::SignalInfo::parse(m)?))
+            }
+            (service::NAS, nas::msg::OPERATOR_NAME) => {
+                Some(Event::OperatorName(nas::OperatorName::parse(m)?))
             }
             _ => None,
         })
@@ -95,6 +106,24 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardToken(u32);
 
+/// A NAS Get PLMN Name request for the registered PLMN, whose serving
+/// system carried no operator name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlmnNameRequest {
+    pub mcc: u16,
+    pub mnc: u16,
+    pub mnc_three_digits: Option<bool>,
+    /// MCC and MNC digits, to hand back in [`Event::PlmnName`].
+    pub numeric: String,
+}
+
+impl PlmnNameRequest {
+    /// The request payload (`nas::msg::GET_PLMN_NAME`).
+    pub fn payload(&self) -> Vec<u8> {
+        nas::plmn_name_request(self.mcc, self.mnc, self.mnc_three_digits)
+    }
+}
+
 /// One slot's radio state, as `IRadioModem`, `IRadioSim` and
 /// `IRadioNetwork` report it. Starts unavailable with an unknown card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +139,12 @@ pub struct RilState {
     serving_system: Option<nas::ServingSystem>,
     registration: Registration,
     signal: SignalStrength,
+    /// The SIM's service provider name (NAS Operator Name).
+    spn: Option<String>,
+    /// Names from Get PLMN Name, for the PLMN (numeric) they were asked for.
+    plmn_names: Option<(String, NetworkNames)>,
+    /// The PLMN (numeric) a Get PLMN Name was last handed out for.
+    plmn_name_asked: Option<String>,
 }
 
 impl RilState {
@@ -123,6 +158,9 @@ impl RilState {
             serving_system: None,
             registration: Registration::default(),
             signal: SignalStrength::default(),
+            spn: None,
+            plmn_names: None,
+            plmn_name_asked: None,
         }
     }
 
@@ -146,9 +184,13 @@ impl RilState {
                     } else {
                         self.card_gen = self.card_gen.wrapping_add(1);
                         self.iccid_requested = false;
+                        self.forget_card_names();
                     }
+                } else {
+                    self.forget_card_names();
                 }
                 self.card = Some(new);
+                self.refresh_registration();
             }
             Event::Iccid(token, iccid) => {
                 if token == CardToken(self.card_gen) && self.card_present() {
@@ -164,16 +206,37 @@ impl RilState {
                     Some(prev) => network::merge_serving_system(&prev, ss),
                     None => ss,
                 };
-                self.registration = network::registration(&ss, self.config.emergency_calls);
                 self.serving_system = Some(ss);
+                self.refresh_registration();
             }
             Event::SignalInfo(si) if self.radio == RadioState::On => {
                 self.signal = network::signal_strength(&si)
             }
             Event::ServingSystem(_) | Event::SignalInfo(_) => {}
+            Event::OperatorName(on) => {
+                // Only while a card is in: a late answer about a removed
+                // card would name the wrong operator.
+                // An indication without TLV 0x10 (sent for NITZ names, say)
+                // says nothing about the SPN: keep it.
+                if let (true, Some(spn)) = (self.card_present(), on.spn) {
+                    let name = text::clean(&text::sim_alpha(&spn.name));
+                    self.spn = (!name.is_empty()).then_some(name);
+                    self.refresh_registration();
+                }
+            }
+            Event::PlmnName(numeric, name) => {
+                if self.plmn_name_asked.as_ref() == Some(&numeric) {
+                    self.plmn_names = name
+                        .as_ref()
+                        .and_then(NetworkNames::from_plmn_name)
+                        .map(|n| (numeric, n));
+                    self.refresh_registration();
+                }
+            }
             Event::ModemGone => {
                 self.set_radio(RadioState::Unavailable);
                 self.card = None;
+                self.forget_card_names();
             }
         }
 
@@ -197,6 +260,46 @@ impl RilState {
     /// What Android sees: radio state, registration, signal.
     fn view(&self) -> (RadioState, &Registration, &SignalStrength) {
         (self.radio, &self.registration, &self.signal)
+    }
+
+    /// Recomputes the registration from the last serving system and fills
+    /// in operator names it left out: the modem's name for the PLMN (Get
+    /// PLMN Name), else on the home network (not roaming) the SIM's
+    /// service provider name.
+    fn refresh_registration(&mut self) {
+        let Some(ss) = self.serving_system.as_ref() else {
+            return;
+        };
+        self.registration = network::registration(ss, self.config.emergency_calls);
+        let Some(numeric) = self
+            .registration
+            .operator
+            .as_ref()
+            .map(|o| &o.operator_numeric)
+        else {
+            return;
+        };
+        let roaming = ss.roaming == Some(nas::roaming::ON);
+        let names = match (&self.plmn_names, &self.spn) {
+            (Some((n, names)), _) if n == numeric => Some(names.clone()),
+            (_, Some(spn)) if !roaming => Some(NetworkNames {
+                long: spn.clone(),
+                short: spn.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(names) = names {
+            network::fill_operator_names(&mut self.registration, &names);
+        }
+    }
+
+    /// Drops the names that depend on the card: its SPN, and the modem's
+    /// PLMN names (they come from the card's EF OPL/PNN too), so that the
+    /// next card's are asked for.
+    fn forget_card_names(&mut self) {
+        self.spn = None;
+        self.plmn_names = None;
+        self.plmn_name_asked = None;
     }
 
     fn card_present(&self) -> bool {
@@ -245,6 +348,35 @@ impl RilState {
         Some(CardToken(self.card_gen))
     }
 
+    /// Whether the service should send NAS Get PLMN Name now: registered
+    /// on a PLMN whose serving system gave no operator name, not asked for
+    /// this PLMN yet. Hands out each PLMN's request once (a failure isn't
+    /// retried until the phone registers elsewhere and comes back); apply
+    /// the response as [`Event::PlmnName`].
+    pub fn take_plmn_name_request(&mut self) -> Option<PlmnNameRequest> {
+        let ss = self.serving_system.as_ref()?;
+        let p = ss.plmn.as_ref()?;
+        if !text::clean(&p.description).is_empty() {
+            return None;
+        }
+        let op = self.registration.operator.as_ref()?;
+        if self.plmn_name_asked.as_ref() == Some(&op.operator_numeric) {
+            return None;
+        }
+        self.plmn_name_asked = Some(op.operator_numeric.clone());
+        Some(PlmnNameRequest {
+            mcc: p.mcc,
+            mnc: p.mnc,
+            mnc_three_digits: ss.mnc_three_digits,
+            numeric: op.operator_numeric.clone(),
+        })
+    }
+
+    /// The SIM's service provider name, as the modem reported it.
+    pub fn service_provider_name(&self) -> Option<&str> {
+        self.spn.as_deref()
+    }
+
     /// `getVoiceRegistrationState`.
     pub fn voice_registration(&self) -> &RegStateResult {
         &self.registration.voice
@@ -269,7 +401,7 @@ impl RilState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aidl::{app, RadioTechnology, RegState, VALUE_UNAVAILABLE};
+    use crate::aidl::{app, CellIdentity, RadioTechnology, RegState, VALUE_UNAVAILABLE};
     use crate::network::tests::serving_system_msg;
     use crate::sim::tests::{app_bytes, card_status_msg};
     use qmi::nas::{attach_state, radio_interface, registration_state, roaming, service_status};
@@ -599,5 +731,126 @@ mod tests {
             s.apply(event(service::NAS, &limited));
             assert_eq!(s.voice_registration().reg_state, want);
         }
+    }
+
+    fn lte_on(plmn: (u16, u16, &str), roam: u8) -> Message {
+        serving_system_msg(
+            true,
+            registration_state::REGISTERED,
+            attach_state::DETACHED,
+            attach_state::ATTACHED,
+            &[radio_interface::LTE],
+            Some(roam),
+            &[],
+            Some(plmn),
+            Some(service_status::AVAILABLE),
+        )
+    }
+
+    fn operator_name_ind(spn: &[u8]) -> Message {
+        let mut t = vec![0x10, 2 + spn.len() as u8, 0, 0, spn.len() as u8];
+        t.extend_from_slice(spn);
+        ind(nas::msg::OPERATOR_NAME, &t)
+    }
+
+    /// Get PLMN Name response: no SPN, short "Net" and long "Network",
+    /// ASCII.
+    fn plmn_name() -> nas::PlmnName {
+        let mut v = vec![nas::name_encoding::ASCII7, 0, 1, 0, 0, 3];
+        v.extend_from_slice(b"Net");
+        v.extend_from_slice(&[1, 0, 0, 7]);
+        v.extend_from_slice(b"Network");
+        let mut tlvs = vec![0x10, v.len() as u8, 0];
+        tlvs.extend_from_slice(&v);
+        let m = Message::new(MessageType::Response, 1, nas::msg::GET_PLMN_NAME, tlvs).unwrap();
+        nas::PlmnName::parse(&m).unwrap().unwrap()
+    }
+
+    #[test]
+    fn operator_names_fill_in() {
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        // A name in the serving system: nothing to ask.
+        s.apply(event(service::NAS, &lte_registered()));
+        assert_eq!(s.take_plmn_name_request(), None);
+
+        // No name: ask the modem, once.
+        assert_eq!(
+            s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF))),
+            vec![NetworkStateChanged]
+        );
+        assert_eq!(s.operator().unwrap().alpha_long, "");
+        let req = s.take_plmn_name_request().unwrap();
+        assert_eq!((req.mcc, req.mnc, req.numeric.as_str()), (204, 16, "20416"));
+        assert_eq!(req.payload()[..7], [0x01, 4, 0, 204, 0, 16, 0]);
+        assert_eq!(s.take_plmn_name_request(), None);
+        // An answer for another PLMN is dropped.
+        assert_eq!(
+            s.apply(Event::PlmnName("20408".into(), Some(plmn_name()))),
+            vec![]
+        );
+        assert_eq!(
+            s.apply(Event::PlmnName(req.numeric.clone(), Some(plmn_name()))),
+            vec![NetworkStateChanged]
+        );
+        let op = s.operator().unwrap();
+        assert_eq!(
+            (op.alpha_long.as_str(), op.alpha_short.as_str()),
+            ("Network", "Net")
+        );
+        let CellIdentity::Lte(f) = &s.data_registration().cell_identity else {
+            panic!("LTE cell");
+        };
+        assert_eq!(f.operator_names.alpha_long, "Network");
+        // The next serving system indication keeps the names.
+        assert_eq!(
+            s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF))),
+            vec![]
+        );
+
+        // Another PLMN without a name, and the modem has none either: the
+        // SIM's SPN on the home network, nothing while roaming.
+        s.apply(event(service::NAS, &lte_on((204, 4, ""), roaming::OFF)));
+        let req = s.take_plmn_name_request().unwrap();
+        s.apply(Event::PlmnName(req.numeric, None));
+        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(
+            s.apply(event(service::NAS, &operator_name_ind(b"Test SPN\xff\xff"))),
+            vec![NetworkStateChanged]
+        );
+        assert_eq!(s.service_provider_name(), Some("Test SPN"));
+        assert_eq!(s.operator().unwrap().alpha_short, "Test SPN");
+        s.apply(event(service::NAS, &lte_on((204, 4, ""), roaming::ON)));
+        assert_eq!(s.operator().unwrap().alpha_long, "");
+
+        // An Operator Name indication without the SPN TLV keeps it.
+        assert_eq!(
+            s.apply(event(
+                service::NAS,
+                &ind(nas::msg::OPERATOR_NAME, &[0x13, 1, 0, b'X'])
+            )),
+            vec![]
+        );
+        assert_eq!(s.service_provider_name(), Some("Test SPN"));
+
+        // The card leaves: its SPN and the PLMN names go with it (the next
+        // card's are asked for); a late Operator Name indication doesn't
+        // bring them back.
+        s.apply(event(
+            service::UIM,
+            &card_status_msg(
+                MessageType::Indication,
+                0xffff,
+                &[(card_state::ABSENT, vec![])],
+            ),
+        ));
+        assert_eq!(s.service_provider_name(), None);
+        s.apply(event(service::NAS, &operator_name_ind(b"Old")));
+        assert_eq!(s.service_provider_name(), None);
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF)));
+        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20416");
     }
 }

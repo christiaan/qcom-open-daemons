@@ -6,7 +6,7 @@ UIM and NAS services report, mapped to the types of Android's
 17, `android.hardware.radio.*` version 5). No I/O and no binder or AIDL
 dependency: everything is host-tested from hand-built QMI messages
 (`cargo test -p ril-core`). Groundwork for M9a (SIM and signal),
-doha_android#193; plan in doha_android's M9 research notes.
+doha_android#193 and #200; plan in doha_android's M9 research notes.
 
 ## What it covers
 
@@ -16,6 +16,10 @@ doha_android#193; plan in doha_android's M9 research notes.
 | `CardStatus` (`getIccCardStatus`, `simStatusChanged`) | UIM Get Card Status / Card Status indication; ICCID from EF 0x2FE2 | `sim` |
 | `RegStateResult` voice and data, `OperatorInfo` (`get*RegistrationState`, `getOperator`, `networkStateChanged`) | NAS Get Serving System / Serving System indication | `network` |
 | `SignalStrength` (`getSignalStrength`, `currentSignalStrength`) | NAS Get Signal Info / Signal Info indication | `network` |
+| `OperatorInfo` names when the serving system has none | NAS Get PLMN Name; SIM SPN from NAS Get Operator Name / Operator Name indication | `state`, `network`, `text` |
+| `iccIoForApp` (READ BINARY, READ RECORD, GET RESPONSE) | UIM Read Transparent, Read Record, Get File Attributes | `iccio` |
+| `getImsiForApp` | UIM Read Transparent of EF IMSI | `iccio`, `files` |
+| `supplyIccPin[2]ForApp`, `supplyIccPuk[2]ForApp`, `changeIccPin[2]ForApp` | UIM Verify, Unblock, Change PIN | `pin` |
 
 Mapping choices worth knowing:
 
@@ -42,9 +46,41 @@ Mapping choices worth knowing:
   primary GW session application gives `gsmUmtsSubscriptionAppIndex`, the
   first ISIM `imsSubscriptionAppIndex`. `Config::slot` picks the card, so a
   second slot (XT2019-2) is a second `RilState`.
-- Privacy: ICCID and cell location are `qmi::Sensitive` (`Debug` prints
-  `Sensitive(..)`), so `{:?}` of any type here is safe to log. IMEI, IMSI
-  and phone numbers don't pass through this crate.
+- SIM files (`iccio`): the session follows the AID: none means the card
+  itself (EF ICCID and other MF files), the primary/secondary GW or 1x
+  application's AID its provisioning session, any other AID a
+  non-provisioning session. Paths are taken with or without the leading
+  `3F00`. A failed read the card answered goes to Android as its status
+  words with `RadioError::NONE` (Android's file handler reads them); a
+  missing file or denied access without status words becomes `6A 82` /
+  `69 82`. GET RESPONSE is answered in the TS 51.011 2G layout that
+  Android's `IccFileHandler` parses (size, structure, record length),
+  built from Get File Attributes. Writes (UPDATE BINARY/RECORD), STATUS
+  and relative READ RECORD modes answer `REQUEST_NOT_SUPPORTED` for now.
+- PINs (`pin`): codes are checked first (PIN 4-8 digits, PUK 8, ETSI TS
+  102 221 9.5.1; else `INVALID_ARGUMENTS`), PIN1 goes out as the UPIN
+  when the card says it replaces PIN1. A wrong code is
+  `PASSWORD_INCORRECT` with the attempts left (PUK attempts for an
+  unblock); a PIN that just got blocked is `PASSWORD_INCORRECT` with 0
+  left (PIN1) or `SIM_PUK2` (PIN2); retries unknown are -1.
+- Operator names: the serving system's description first; without one,
+  the modem's name for that PLMN (NAS Get PLMN Name, which looks at the
+  SIM's EF OPL/PNN, NITZ and its own table); without that, on the home
+  network only, the SIM's service provider name. A card change or
+  removal drops the SPN and the PLMN names (they come from the card's
+  EF OPL/PNN too) and asks again. Android combines the
+  SPN with `getOperator` itself following EF SPN's display rules, so
+  roaming never shows the SPN as the network name. Name codings: GSM
+  7-bit packed (TS 23.038/24.008) or UCS-2; UCS-2 is taken as
+  little-endian as libqmi documents for the Operator Name TLVs (not
+  checked on doha's modem yet).
+- Privacy: ICCID, IMSI, SIM file contents and cell location are
+  `qmi::Sensitive` (`Debug` prints `Sensitive(..)`), so `{:?}` of any type
+  here is safe to log. PINs and PUKs only exist as `qmi::uim::Pin`, whose
+  `Debug` prints `Pin(..)` and which zeroes its digits when dropped; the
+  request payloads carrying them are `Sensitive` and `pin::Action`'s
+  `Debug` leaves the codes out. IMEI and phone numbers don't pass through
+  this crate.
 
 ## How the AIDL service will use it
 
@@ -60,7 +96,13 @@ and the binder objects; this crate is its model.
    - `nas.register_indications(&startup::nas_indications())`,
      `nas.config_signal_info(&startup::signal_thresholds())`,
      `nas.serving_system()` → `Event::ServingSystem`,
-     `nas.signal_info()` → `Event::SignalInfo`.
+     `nas.signal_info()` → `Event::SignalInfo`,
+     `nas.operator_name()` → `Event::OperatorName`, and again each time
+     the card's subscription application turns ready (the modem reads
+     EF SPN then). NAS Register Indications has no field for Operator
+     Name indications in libqmi's definitions, so whether doha's modem
+     sends them unasked is open; when one comes it is applied (one
+     without the SPN TLV keeps the SPN).
    After every `RadioStateChanged(On)`, ask NAS again for the serving
    system and signal.
 2. **Indications**: for each QMI indication,
@@ -68,25 +110,47 @@ and the binder objects; this crate is its model.
    each returned `Notification` as the AIDL indication of the same name
    (`RadioIndicationType::UNSOLICITED`). A QRTR `DEL_SERVER` for the modem's
    services is `Event::ModemGone`.
-3. **ICCID**: after each `apply`, when `state.take_iccid_request()`
-   returns a token, read EF ICCID (UIM Read Transparent, file 0x2FE2 under
-   MF 0x3F00; not in the `qmi` crate yet), pass the bytes to
-   `sim::iccid_from_ef` and apply `Event::Iccid(token, iccid)`. Each card
-   gets one read (no retry loop on a failing card); a result for a card
-   that has since been swapped is dropped.
+3. **Follow-up reads**: after each `apply`,
+   - when `state.take_iccid_request()` returns a token, read EF ICCID
+     (`uim.read_transparent(&card_session, &files::ef_iccid(), 0, 10, t)`
+     with `card_session = sim::card_session(slot)`), pass the bytes to `sim::iccid_from_ef` and apply
+     `Event::Iccid(token, iccid)`. Each card gets one read (no retry loop
+     on a failing card); a result for a card that has since been swapped
+     is dropped.
+   - when `state.take_plmn_name_request()` returns a request, send NAS
+     Get PLMN Name with its `payload()` and apply `Event::PlmnName(numeric,
+     nas::PlmnName::parse(&resp))` (`None` on failure). Asked once per
+     PLMN.
 4. **Getters** answer from `RilState`, converting the `aidl` mirror types
    field by field into the generated binder types, and filling what the
    mirrors leave out with the AIDL's unknown values (CDMA/EVDO signal,
    `atr`, `eid`, cell PCI/EARFCN, `accessTechnologySpecificInfo` =
    `noinit`). `card_status()` = `None` answers `RADIO_NOT_AVAILABLE`;
    `operator()` = `None` answers three empty strings.
-5. **Requests** that change the modem: `setRadioPower(on)` →
+5. **SIM requests** that don't change the state: `iccIoForApp` →
+   `iccio::plan(&io, card, slot)`, send `req.payload()` with
+   `Client::request` (not `call`: failures carry the card's status
+   words), answer with `iccio::result(req.op, &resp)` (a QMI failure
+   with "normal" status words, 90/91/9E/9F, is `SIM_ERR`, not a read of
+   nothing);
+   `getImsiForApp` → `iccio::imsi_request` / `imsi_result`; the PIN
+   requests → `pin::plan(card, slot, aid, Which::Pin1/Pin2, Action::...)`,
+   send `req.msg_id()` with `req.payload()` and wipe the payload with
+   `qmi::wipe` after sending, answer with `pin::result(&req, &resp)`. `card` is the last `uim::CardStatus`
+   (the service keeps it next to the state). A refused plan is answered
+   at once with its `RadioError`. After a successful PIN request the
+   modem sends a Card Status indication, which updates `getIccCardStatus`.
+6. **Requests** that change the modem: `setRadioPower(on)` →
    `dms.set_operating_mode(modem::operating_mode_for_power(on))`, then
    the Event Report (or a Get Operating Mode) moves the state;
    `setSignalStrengthReportingCriteria` → `nas.config_signal_info` with
    Android's thresholds.
 
-Still missing for M9a, in the service ticket or the `qmi` crate: UIM Read
-Transparent/Record (ICCID, IMSI via `getImsiForApp`, `iccIoForApp`), PIN
-verify, NAS operator names beyond the serving system's PLMN description
-(EONS/SPN), `IRadioConfig` and the stubs for the other interfaces.
+Still missing for M9a, in the service ticket or the `qmi` crate:
+`iccIoForApp` writes (UPDATE BINARY/RECORD with PIN2), facility locks
+(`getFacilityLockForApp`/`setFacilityLockForApp`: enabling or disabling
+the PIN), EONS beyond Get PLMN Name (NITZ names, EF OPL/PNN read by the
+HAL), `IRadioConfig` and the stubs for the other interfaces. Nothing of
+#200 has run against doha's modem yet: the file path byte order (file
+ids little-endian, like every QMI integer), the PLMN name codings and
+the GET RESPONSE translation are checked only against the specs.
