@@ -124,6 +124,21 @@ pub mod sv_status {
     pub const TRACK: u32 = 2;
 }
 
+/// `QmiLocHealthStatus`.
+pub mod health {
+    pub const UNHEALTHY: u8 = 0;
+    pub const HEALTHY: u8 = 1;
+}
+
+/// `QmiLocNavigationData`: which orbit data the engine has for a
+/// satellite ([`SvInfo::nav_data`], valid with [`sv_valid::SVINFO_MASK`]).
+/// libqmi documents these as enum values, not bits; not checked against a
+/// modem yet.
+pub mod nav_data {
+    pub const HAS_EPHEMERIS: u8 = 0;
+    pub const HAS_ALMANAC: u8 = 1;
+}
+
 /// `QmiLocSatelliteValidInformation` bits: which [`SvInfo`] fields hold
 /// data.
 pub mod sv_valid {
@@ -264,9 +279,38 @@ impl SvInfoReport {
     }
 }
 
-/// Position Report indication, the fields a first GNSS HAL needs. The
-/// position is [`Sensitive`].
-#[derive(Debug, Clone, PartialEq)]
+/// GPS week and time of week (Position Report TLV 0x27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpsTime {
+    /// Weeks since 1980-01-06 00:00:00 GPS time.
+    pub weeks: u16,
+    pub time_of_week_ms: u32,
+}
+
+impl Decode for GpsTime {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(GpsTime {
+            weeks: r.read()?,
+            time_of_week_ms: r.read()?,
+        })
+    }
+}
+
+/// `QmiLocTechnologyUsed` bits (Position Report TLV 0x23).
+pub mod technology {
+    pub const SATELLITE: u32 = 1 << 0;
+    pub const CELLULAR: u32 = 1 << 1;
+    pub const WIFI: u32 = 1 << 2;
+    pub const SENSORS: u32 = 1 << 3;
+    pub const REFERENCE_LOCATION: u32 = 1 << 4;
+    pub const INJECTED_POSITION: u32 = 1 << 5;
+    pub const AFLT: u32 = 1 << 6;
+    pub const HYBRID: u32 = 1 << 7;
+}
+
+/// Position Report indication, the fields a GNSS HAL needs. The position
+/// (latitude, longitude, altitude) is [`Sensitive`].
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PositionReport {
     /// TLV 0x01, [`session_status`].
     pub session_status: u32,
@@ -276,14 +320,36 @@ pub struct PositionReport {
     pub latitude: Option<Sensitive<f64>>,
     /// TLV 0x11, degrees.
     pub longitude: Option<Sensitive<f64>>,
-    /// TLV 0x12, metres.
+    /// TLV 0x12, metres (circular).
     pub horizontal_uncertainty_m: Option<f32>,
+    /// TLV 0x16, percent.
+    pub horizontal_confidence_pct: Option<u8>,
+    /// TLV 0x18, metres per second.
+    pub horizontal_speed_mps: Option<f32>,
+    /// TLV 0x19, metres per second.
+    pub speed_uncertainty_mps: Option<f32>,
     /// TLV 0x1a, metres above the WGS-84 ellipsoid.
     pub altitude_ellipsoid_m: Option<Sensitive<f32>>,
+    /// TLV 0x1c, metres.
+    pub vertical_uncertainty_m: Option<f32>,
+    /// TLV 0x1d, percent.
+    pub vertical_confidence_pct: Option<u8>,
+    /// TLV 0x20, degrees.
+    pub heading_deg: Option<f32>,
+    /// TLV 0x21, degrees.
+    pub heading_uncertainty_deg: Option<f32>,
+    /// TLV 0x23, [`technology`] bits.
+    pub technology_used: Option<u32>,
     /// TLV 0x25, milliseconds since the Unix epoch.
     pub utc_timestamp_ms: Option<u64>,
+    /// TLV 0x26, GPS-UTC leap seconds.
+    pub leap_seconds: Option<u8>,
+    /// TLV 0x27.
+    pub gps_time: Option<GpsTime>,
     /// TLV 0x2c, satellite ids used in the fix.
     pub satellites_used: Vec<u16>,
+    /// TLV 0x2d: the altitude was assumed, not measured.
+    pub altitude_assumed: Option<bool>,
 }
 
 impl PositionReport {
@@ -294,11 +360,22 @@ impl PositionReport {
             latitude: m.get::<f64>(0x10)?.map(Sensitive::new),
             longitude: m.get::<f64>(0x11)?.map(Sensitive::new),
             horizontal_uncertainty_m: m.get(0x12)?,
+            horizontal_confidence_pct: m.get(0x16)?,
+            horizontal_speed_mps: m.get(0x18)?,
+            speed_uncertainty_mps: m.get(0x19)?,
             altitude_ellipsoid_m: m.get::<f32>(0x1a)?.map(Sensitive::new),
+            vertical_uncertainty_m: m.get(0x1c)?,
+            vertical_confidence_pct: m.get(0x1d)?,
+            heading_deg: m.get(0x20)?,
+            heading_uncertainty_deg: m.get(0x21)?,
+            technology_used: m.get(0x23)?,
             utc_timestamp_ms: m.get(0x25)?,
+            leap_seconds: m.get(0x26)?,
+            gps_time: m.get(0x27)?,
             satellites_used: m
                 .decode_tlv(0x2c, |r| r.var_array(LenPrefix::U8))?
                 .unwrap_or_default(),
+            altitude_assumed: m.get(0x2d)?,
         })
     }
 
@@ -531,7 +608,14 @@ mod tests {
             .put(0x10, &0.5f64)
             .put(0x11, &0.25f64)
             .put(0x12, &12.0f32)
-            .put_var_array(0x2c, &[3u16, 5, 9], LenPrefix::U8);
+            .put(0x16, &68u8)
+            .put(0x18, &1.5f32)
+            .put(0x20, &90.0f32)
+            .put(0x23, &technology::SATELLITE)
+            .put(0x26, &18u8)
+            .put_bytes(0x27, &[0x10, 0x09, 0x40, 0x42, 0x0f, 0x00])
+            .put_var_array(0x2c, &[3u16, 5, 9], LenPrefix::U8)
+            .put(0x2d, &false);
         let m = parsed(
             MessageType::Indication,
             msg::POSITION_REPORT,
@@ -542,6 +626,24 @@ mod tests {
         assert_eq!(*p.latitude.unwrap().expose(), 0.5);
         assert_eq!(p.horizontal_uncertainty_m, Some(12.0));
         assert_eq!(p.satellites_used, [3, 5, 9]);
+        assert_eq!(p.horizontal_confidence_pct, Some(68));
+        assert_eq!(
+            (p.horizontal_speed_mps, p.heading_deg),
+            (Some(1.5), Some(90.0))
+        );
+        assert_eq!(p.technology_used, Some(technology::SATELLITE));
+        assert_eq!(
+            (p.leap_seconds, p.gps_time),
+            (
+                Some(18),
+                Some(GpsTime {
+                    weeks: 0x0910,
+                    time_of_week_ms: 1_000_000
+                })
+            )
+        );
+        assert_eq!(p.altitude_assumed, Some(false));
+        assert_eq!(p.vertical_uncertainty_m, None);
         assert!(!format!("{p:?}").contains("0.25"));
 
         let m = parsed(

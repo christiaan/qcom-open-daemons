@@ -1,0 +1,16 @@
+[package]
+name = "gnss-core"
+version = "0.1.0"
+description = "GNSS HAL state: QMI LOC sessions and reports mapped to Android's GNSS AIDL types."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "gnss_core"
+
+[dependencies]
+qmi = { path = "../qmi" }
+
+[dev-dependencies]
+qrtr = { path = "../qrtr" }
