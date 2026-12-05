@@ -9,10 +9,12 @@ working open implementations for mainline aren't rewritten here: the
 modem boot chain uses Linaro's `qrtr`, `pd-mapper`, `rmtfs` and
 `tqftpserv`.
 
-Status: early. Host-tested so far: `libs/mdmdetect` and
-`daemons/netmgrd` (milestone 1). Run on a phone: `crates/qseecom` (4.14
-backend) through `tools/fpc-probe`, which loads the FPC fingerprint TA
-and reads its build info.
+Status: early. Host-tested so far: `libs/mdmdetect`,
+`daemons/netmgrd` (milestone 1), and the `qmi` crate's typed clients for
+DMS, NAS, UIM, WMS and LOC with `tools/qmi-probe` (groundwork for a
+clean-room radio HAL and GNSS HAL, doha_android#191). Run on a phone:
+`crates/qseecom` (4.14 backend) through `tools/fpc-probe`, which loads
+the FPC fingerprint TA and reads its build info.
 
 ## Clean-room rule
 
@@ -22,7 +24,8 @@ This code is written **only** from:
   repo; the documenting side of the clean room), and
 - public specifications and open-source code under compatible licenses:
   AOSP HAL definitions, Linux and kernel UAPI headers, published QMI
-  definitions, Linaro's `qrtr`, `pd-mapper`, `rmtfs` and `tqftpserv`
+  definitions (libqmi's `data/qmi-service-*.json`, used for message and
+  TLV layouts only), Linaro's `qrtr`, `pd-mapper`, `rmtfs` and `tqftpserv`
   (BSD-3-Clause; keep their copyright notices when reusing code).
 
 Never use the vendor binaries, their disassembly, decompiler output,
@@ -38,7 +41,8 @@ The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
 
 ```
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
-crates/qmi/       QMI message encoding and decoding (TLVs, services)
+crates/qmi/       QMI message encoding and decoding (TLVs, client, server)
+                  and typed clients for DMS, NAS, UIM, WMS and LOC
 crates/qseecom/   QSEECom client: load TrustZone apps, send them commands
 daemons/<name>/   one directory per replacement daemon
 libs/<name>/      one directory per replacement vendor shared library

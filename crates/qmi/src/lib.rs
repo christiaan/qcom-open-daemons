@@ -17,6 +17,15 @@
 //! - [`Server`] receives requests and client departures and sends
 //!   responses and indications.
 //!
+//! - Typed clients for the modem services a RIL and a GNSS HAL need:
+//!   [`dms::Dms`] (revision, ids, operating mode), [`nas::Nas`] (serving
+//!   system, signal, their indications), [`uim::Uim`] (card status),
+//!   [`wms::Wms`] (raw SMS send, read, event report, ack) and [`loc::Loc`]
+//!   (GNSS session, NMEA, satellites, position). Each module also has the
+//!   request encoders and response/indication parsers on their own, and
+//!   [`service`] has the service numbers. Identifiers, PDUs, cell ids and
+//!   positions decode to [`Sensitive`], whose `Debug` hides the value.
+//!
 //! Both are blocking with timeouts and generic over a [`Transport`], which
 //! [`qrtr::Socket`] implements on Linux and Android. The socket's fd can be
 //! polled, so an async wrapper can be added later without changing this
@@ -26,7 +35,8 @@
 //! `qmi_response_type_v01`, common error codes), `drivers/soc/qcom/qmi_encdec.c`
 //! (value encoding) and `qmi_interface.c` (transactions, lookups, service
 //! registration), Linaro's `qrtr` `lib/qmi.c`, and libqmi for protocol
-//! facts. No code was copied from any of them.
+//! facts (the service modules' message and TLV layouts are from its
+//! `data/qmi-service-*.json`). No code was copied from any of them.
 //!
 //! ```
 //! use qmi::{Message, MessageType, ResponseResult, TlvWriter, RESULT_TLV};
@@ -42,9 +52,17 @@
 mod client;
 mod error;
 mod message;
+mod sensitive;
 mod server;
+pub mod service;
 pub mod tlv;
 mod transport;
+
+pub mod dms;
+pub mod loc;
+pub mod nas;
+pub mod uim;
+pub mod wms;
 
 pub use client::{Client, IndicationHandler};
 pub use error::{DecodeError, EncodeError, Error};
@@ -52,6 +70,7 @@ pub use message::{
     error_code, result_code, Header, Message, MessageType, ResponseResult, HEADER_LEN,
     MAX_MESSAGE_LEN, RESULT_TLV,
 };
+pub use sensitive::Sensitive;
 pub use server::{Event, Server};
 pub use tlv::{Decode, Encode, LenPrefix, Reader, TlvWriter};
 pub use transport::Transport;

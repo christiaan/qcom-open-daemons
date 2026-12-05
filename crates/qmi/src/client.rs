@@ -33,6 +33,9 @@ pub struct Client<T: Transport> {
     gone: bool,
     indications: VecDeque<Message>,
     handler: Option<IndicationHandler>,
+    /// Indication id [`Client::wait_for_indication`] is waiting for; it is
+    /// queued even when a handler is set.
+    awaiting: Option<u16>,
     buf: Vec<u8>,
 }
 
@@ -46,6 +49,7 @@ impl<T: Transport> Client<T> {
             gone: false,
             indications: VecDeque::new(),
             handler: None,
+            awaiting: None,
             buf: vec![0; MAX_MESSAGE_LEN],
         }
     }
@@ -105,6 +109,80 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+    }
+
+    /// [`Client::request`], then [`Message::check_result`]: a response
+    /// reporting failure is [`Error::Qmi`].
+    pub fn call(
+        &mut self,
+        msg_id: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Message, Error> {
+        let resp = self.request(msg_id, payload, timeout)?;
+        resp.check_result()?;
+        Ok(resp)
+    }
+
+    /// [`Client::call`] for request `msg_id`, then waits for indication
+    /// `ind_id` carrying its outcome, all within `timeout`; `Ok(None)` when
+    /// the response came but the indication didn't. Services that answer a
+    /// request with a plain response and report the outcome in a later
+    /// indication (QMI LOC) need this.
+    ///
+    /// `ind_id` indications already queued are dropped before sending:
+    /// they belong to an earlier request (one that timed out, say), not to
+    /// this one. Indications carry no transaction id, so a late one that
+    /// arrives after this request was sent can't be told apart. From the
+    /// send on, `ind_id` indications are queued for this call even when a
+    /// handler is set, so one that comes with the response isn't lost to
+    /// the handler.
+    pub fn call_and_wait(
+        &mut self,
+        msg_id: u16,
+        payload: &[u8],
+        ind_id: u16,
+        timeout: Duration,
+    ) -> Result<Option<Message>, Error> {
+        let deadline = Instant::now() + timeout;
+        self.indications.retain(|m| m.msg_id() != ind_id);
+        self.awaiting = Some(ind_id);
+        let r = self.call(msg_id, payload, timeout).and_then(|_| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.wait_for_indication(ind_id, left)
+        });
+        self.awaiting = None;
+        r
+    }
+
+    /// Waits up to `timeout` for an indication with id `msg_id` and returns
+    /// it (`Ok(None)` on timeout); one already queued is returned at once.
+    /// Other indications keep their way: to the handler if one is set, else
+    /// to the queue, in order. For a request whose outcome comes in an
+    /// indication, use [`Client::call_and_wait`].
+    pub fn wait_for_indication(
+        &mut self,
+        msg_id: u16,
+        timeout: Duration,
+    ) -> Result<Option<Message>, Error> {
+        let deadline = Instant::now() + timeout;
+        let outer = self.awaiting.replace(msg_id);
+        let r = loop {
+            if let Some(i) = self.indications.iter().position(|m| m.msg_id() == msg_id) {
+                break Ok(self.indications.remove(i));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Ok(None);
+            }
+            match self.process(Some(left)) {
+                Ok(true) => {}
+                Ok(false) => break Ok(None),
+                Err(e) => break Err(e),
+            }
+        };
+        self.awaiting = outer;
+        r
     }
 
     /// Handles at most one incoming datagram, waiting up to `timeout`
@@ -177,8 +255,8 @@ impl<T: Transport> Client<T> {
                 }
             }
             MessageType::Indication => match self.handler.as_mut() {
-                Some(f) => f(msg),
-                None => self.indications.push_back(msg),
+                Some(f) if self.awaiting != Some(msg.msg_id()) => f(msg),
+                _ => self.indications.push_back(msg),
             },
             MessageType::Request => {}
         }
@@ -354,6 +432,52 @@ mod tests {
         assert!(c.process(Some(T)).unwrap());
         assert!(!c.process(Some(T)).unwrap());
         assert_eq!(*seen.lock().unwrap(), [0x31, 0x32]);
+    }
+
+    #[test]
+    fn call_checks_result() {
+        let mock = Mock::default();
+        mock.respond_with(|_, req| {
+            let h = Header::decode(req).unwrap();
+            let r = if h.msg_id == 1 {
+                ResponseResult::SUCCESS
+            } else {
+                ResponseResult::failure(crate::error_code::NOT_SUPPORTED)
+            };
+            let p = TlvWriter::new().put(RESULT_TLV, &r).finish().unwrap();
+            vec![(SERVER, msg(MessageType::Response, h.txn_id, h.msg_id, &p))]
+        });
+        let mut c = Client::new(&mock, SERVER);
+        c.call(1, &[], T).unwrap();
+        assert!(matches!(c.call(2, &[], T), Err(Error::Qmi(r)) if r.error == 94));
+    }
+
+    #[test]
+    fn wait_for_indication_keeps_others() {
+        let mock = Mock::default();
+        mock.push(SERVER, msg(MessageType::Indication, 1, 0x26, &[]));
+        mock.push(SERVER, msg(MessageType::Indication, 2, 0x4a, &[]));
+        mock.push(SERVER, msg(MessageType::Indication, 3, 0x26, &[]));
+        let mut c = Client::new(&mock, SERVER);
+        let m = c.wait_for_indication(0x4a, T).unwrap().unwrap();
+        assert_eq!(m.txn_id(), 2);
+        // The one before it is still queued; the one after is not read yet.
+        assert_eq!(c.next_indication(Some(T)).unwrap().unwrap().txn_id(), 1);
+        assert_eq!(c.next_indication(Some(T)).unwrap().unwrap().txn_id(), 3);
+        assert!(c.wait_for_indication(0x4a, T).unwrap().is_none());
+
+        // With a handler, others go to it and the awaited one is returned.
+        mock.push(SERVER, msg(MessageType::Indication, 4, 0x26, &[]));
+        mock.push(SERVER, msg(MessageType::Indication, 5, 0x4a, &[]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        c.set_indication_handler(move |m| s.lock().unwrap().push(m.txn_id()));
+        assert_eq!(c.wait_for_indication(0x4a, T).unwrap().unwrap().txn_id(), 5);
+        assert_eq!(*seen.lock().unwrap(), [4]);
+        // After the wait, 0x4a goes to the handler again.
+        mock.push(SERVER, msg(MessageType::Indication, 6, 0x4a, &[]));
+        assert!(c.process(Some(T)).unwrap());
+        assert_eq!(*seen.lock().unwrap(), [4, 6]);
     }
 
     #[test]
