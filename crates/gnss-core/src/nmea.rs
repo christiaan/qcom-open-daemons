@@ -29,7 +29,11 @@ fn valid(s: &str) -> bool {
     let Some((body, sum)) = rest.rsplit_once('*') else {
         return false;
     };
-    if body.is_empty() || !body.is_ascii() || sum.len() != 2 {
+    if body.is_empty()
+        || !body.is_ascii()
+        || sum.len() != 2
+        || !sum.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return false;
     }
     let Ok(sum) = u8::from_str_radix(sum, 16) else {
@@ -77,6 +81,8 @@ mod tests {
             "$GPGGA",
             "$GPGGA*5",
             "$GPGGA*ZZ",
+            // XOR of "AD" is 5: a sign must not pass as a hex digit.
+            "$AD*+5",
         ] {
             assert!(!valid(bad), "{bad}");
         }

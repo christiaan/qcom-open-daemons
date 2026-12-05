@@ -24,6 +24,9 @@ pub const EVENTS: u64 = loc::event::POSITION_REPORT
 /// framework's usual 1 Hz; faster rates are untested on doha's modem).
 pub const MIN_INTERVAL_MS: u32 = 1000;
 
+/// How often a Stop for one session is sent before giving up on it.
+pub const MAX_STOP_ATTEMPTS: u8 = 3;
+
 /// The `IGnss` calls that change the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -64,7 +67,8 @@ pub enum Event {
     /// than success); the commands after it in the same batch weren't
     /// sent. See [`GnssState::wants_retry`].
     CommandFailed(Command),
-    /// Try again to start the session after a [`Event::CommandFailed`].
+    /// Try again after a [`Event::CommandFailed`]: stop a session that
+    /// may still run, start the one the framework wants.
     Retry,
     /// LOC indications.
     Position(PositionReport),
@@ -129,6 +133,12 @@ pub struct GnssState {
     /// The LOC session id running on the modem.
     running: Option<u8>,
     last_id: u8,
+    /// A session that may still run on the modem although nobody wants
+    /// it (its Stop failed, or its Start failed and may have started it),
+    /// with the Stops sent for it so far.
+    stop_pending: Option<(u8, u8)>,
+    /// The last Stop sent, with the Stops sent for that session.
+    stop_sent: Option<(u8, u8)>,
     /// LOC ids of the satellites in the last fix.
     used: Vec<u16>,
 }
@@ -143,12 +153,14 @@ impl GnssState {
         self.running
     }
 
-    /// The framework wants a session but none runs on a connected
-    /// service: a command failed. The service applies [`Event::Retry`]
-    /// after a back-off (the state never retries by itself, so a modem
-    /// that keeps refusing can't cause a request loop).
+    /// A command failed on a connected service, and either the framework
+    /// wants a session that doesn't run or a session may run that nobody
+    /// wants. The service applies [`Event::Retry`] after a back-off (the
+    /// state never retries by itself, so a modem that keeps refusing
+    /// can't cause a request loop; a Stop is given up after
+    /// [`MAX_STOP_ATTEMPTS`]).
     pub fn wants_retry(&self) -> bool {
-        self.wanted && self.connected && self.running.is_none()
+        self.connected && (self.stop_pending.is_some() || (self.wanted && self.running.is_none()))
     }
 
     /// Applies `event`, received at `now`, and returns what to send and
@@ -158,10 +170,8 @@ impl GnssState {
         match event {
             Event::Framework(r) => self.request(r, &mut out),
             Event::ServiceUp => {
+                self.forget_modem();
                 self.connected = true;
-                self.registered = false;
-                self.running = None;
-                self.used.clear();
                 if self.wanted {
                     self.bring_up(&mut out);
                 } else {
@@ -169,20 +179,30 @@ impl GnssState {
                 }
             }
             Event::ServiceGone => {
+                self.forget_modem();
                 self.connected = false;
-                self.registered = false;
-                self.running = None;
-                self.used.clear();
             }
             Event::CommandFailed(c) => {
-                if matches!(c, Command::RegisterEvents(_)) {
-                    self.registered = false;
+                match c {
+                    Command::RegisterEvents(_) => self.registered = false,
+                    Command::Start(req) => self.stop_pending = Some((req.session_id, 0)),
+                    Command::Stop(id) => {
+                        self.stop_pending = self
+                            .stop_sent
+                            .filter(|&(i, n)| i == id && n < MAX_STOP_ATTEMPTS);
+                    }
+                    Command::SetOperationMode(_) => {}
                 }
+                // Whatever failed, the batch's Start (always last) wasn't
+                // confirmed.
                 self.running = None;
             }
             Event::Retry => {
-                if self.wants_retry() {
-                    self.bring_up(&mut out);
+                if self.connected {
+                    self.flush_stop(&mut out);
+                    if self.wanted && self.running.is_none() {
+                        self.bring_up(&mut out);
+                    }
                 }
             }
             Event::Position(p) => {
@@ -224,10 +244,13 @@ impl GnssState {
     fn request(&mut self, r: Request, out: &mut Vec<Action>) {
         match r {
             Request::SetPositionMode(o) => {
+                if o == self.options {
+                    return;
+                }
                 self.options = o;
                 // A running session picks up the new interval on restart.
                 if let Some(id) = self.running.take() {
-                    out.push(Action::Send(Command::Stop(id)));
+                    self.send_stop(id, out);
                     self.bring_up(out);
                 }
             }
@@ -249,7 +272,7 @@ impl GnssState {
                 }
                 self.wanted = false;
                 if let Some(id) = self.running.take() {
-                    out.push(Action::Send(Command::Stop(id)));
+                    self.send_stop(id, out);
                 }
                 self.used.clear();
                 out.push(Action::Notify(Callback::Status(
@@ -270,9 +293,36 @@ impl GnssState {
         }
     }
 
-    /// Registers if needed, sets the operation mode and starts a session
-    /// with a new id. Only while connected.
+    /// The modem's session, registration and pending stops are gone (or
+    /// about to be: a fresh client after the service came back).
+    fn forget_modem(&mut self) {
+        self.registered = false;
+        self.running = None;
+        self.stop_pending = None;
+        self.stop_sent = None;
+        self.used.clear();
+    }
+
+    fn send_stop(&mut self, id: u8, out: &mut Vec<Action>) {
+        let before = match self.stop_pending.take() {
+            Some((i, n)) if i == id => n,
+            _ => 0,
+        };
+        self.stop_sent = Some((id, before + 1));
+        out.push(Action::Send(Command::Stop(id)));
+    }
+
+    fn flush_stop(&mut self, out: &mut Vec<Action>) {
+        if let Some((id, _)) = self.stop_pending {
+            self.send_stop(id, out);
+        }
+    }
+
+    /// Stops a session that may still run, registers if needed, sets the
+    /// operation mode and starts a session with a new id. Only while
+    /// connected.
     fn bring_up(&mut self, out: &mut Vec<Action>) {
+        self.flush_stop(out);
         self.register(out);
         out.push(Action::Send(Command::SetOperationMode(operation_mode(
             self.options.mode,
@@ -470,6 +520,8 @@ mod tests {
         };
         let a = s.apply(fw(Request::SetPositionMode(o)), NOW);
         assert_eq!(sends(&a), [Command::Stop(1), OP, start(2, 10_000)]);
+        // The same options again: no restart.
+        assert!(s.apply(fw(Request::SetPositionMode(o)), NOW).is_empty());
         assert!(notifies(&a).is_empty());
         // Reports of the old session are dropped.
         assert!(s.apply(fix(1, &[]), NOW).is_empty());
@@ -537,11 +589,51 @@ mod tests {
             sends(&s.apply(Event::Retry, NOW)),
             [REG, OP, start(3, 1000)]
         );
-        // Stopped after a failure: no retry wanted.
+        // A failed Start may have started the session: once stopped, the
+        // retry stops it, at most MAX_STOP_ATTEMPTS times.
         s.apply(Event::CommandFailed(start(3, 1000)), NOW);
         s.apply(fw(Request::Stop), NOW);
+        for _ in 0..MAX_STOP_ATTEMPTS {
+            assert!(s.wants_retry());
+            assert_eq!(sends(&s.apply(Event::Retry, NOW)), [Command::Stop(3)]);
+            s.apply(Event::CommandFailed(Command::Stop(3)), NOW);
+        }
         assert!(!s.wants_retry());
         assert!(s.apply(Event::Retry, NOW).is_empty());
+    }
+
+    #[test]
+    fn failed_stop_is_retried() {
+        let mut s = running();
+        let a = s.apply(fw(Request::Stop), NOW);
+        assert_eq!(sends(&a), [Command::Stop(1)]);
+        s.apply(Event::CommandFailed(Command::Stop(1)), NOW);
+        assert!(s.wants_retry());
+        // Started again before the retry: the old session is stopped
+        // first, in the same batch.
+        assert_eq!(
+            sends(&s.apply(fw(Request::Start), NOW)),
+            [Command::Stop(1), OP, start(2, 1000)]
+        );
+        assert!(!s.wants_retry());
+        // A failed Stop during a mode change: the retry stops the old
+        // session and starts the new one.
+        let o = PositionModeOptions {
+            min_interval_ms: 2000,
+            ..Default::default()
+        };
+        s.apply(fw(Request::SetPositionMode(o)), NOW);
+        s.apply(Event::CommandFailed(Command::Stop(2)), NOW);
+        assert_eq!(
+            sends(&s.apply(Event::Retry, NOW)),
+            [Command::Stop(2), OP, start(4, 2000)]
+        );
+        // The service went away: nothing left to stop.
+        s.apply(Event::CommandFailed(Command::Stop(2)), NOW);
+        s.apply(Event::ServiceGone, NOW);
+        s.apply(fw(Request::Stop), NOW);
+        assert_eq!(sends(&s.apply(Event::ServiceUp, NOW)), [REG]);
+        assert!(!s.wants_retry());
     }
 
     #[test]

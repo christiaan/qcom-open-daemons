@@ -24,7 +24,9 @@ const WEEK_MS: i64 = 7 * 24 * 3600 * 1000;
 ///   [`PositionReport::vertical_confidence_pct`].
 /// - An altitude the modem assumed (TLV 0x2d) isn't reported.
 /// - `timestampMillis`: the report's UTC time, else its GPS time with the
-///   leap seconds it gives, else `now`'s wall clock.
+///   leap seconds it gives, else `now`'s wall clock. A time before the GPS
+///   epoch (e.g. 0 from a modem that doesn't know the time yet) counts as
+///   none.
 /// - `elapsedRealtime`: `now`, the time the indication arrived.
 pub fn gnss_location(p: &PositionReport, now: Now) -> Option<GnssLocation> {
     if !p.has_fix() {
@@ -84,10 +86,12 @@ fn accuracy(v: Option<f32>) -> Option<f64> {
 
 /// The fix's UTC time in milliseconds since the Unix epoch.
 fn utc_ms(p: &PositionReport) -> Option<i64> {
-    if let Some(ms) = p.utc_timestamp_ms {
-        return i64::try_from(ms).ok();
-    }
-    Some(gps_to_unix_ms(p.gps_time?, p.leap_seconds?))
+    let utc = p.utc_timestamp_ms.and_then(|ms| i64::try_from(ms).ok());
+    let gps = || Some(gps_to_unix_ms(p.gps_time?, p.leap_seconds?));
+    [utc, gps()]
+        .into_iter()
+        .flatten()
+        .find(|&ms| ms >= GPS_EPOCH_UNIX_MS)
 }
 
 /// GPS week and time of week to Unix milliseconds, given the GPS-UTC leap
@@ -209,6 +213,17 @@ mod tests {
         };
         assert_eq!(gps_to_unix_ms(t, 18), 1_525_564_800_000);
         let p = PositionReport {
+            gps_time: Some(t),
+            leap_seconds: Some(18),
+            ..fix()
+        };
+        assert_eq!(
+            gnss_location(&p, NOW).unwrap().timestamp_millis,
+            1_525_564_800_000
+        );
+        // A zero UTC time: the GPS time.
+        let p = PositionReport {
+            utc_timestamp_ms: Some(0),
             gps_time: Some(t),
             leap_seconds: Some(18),
             ..fix()

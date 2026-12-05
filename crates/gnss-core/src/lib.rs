@@ -41,7 +41,7 @@ pub mod sv;
 
 pub use state::{
     operation_mode, start_request, Action, Callback, Command, Event, GnssState, Request,
-    CAPABILITIES, EVENTS, MIN_INTERVAL_MS,
+    CAPABILITIES, EVENTS, MAX_STOP_ATTEMPTS, MIN_INTERVAL_MS,
 };
 
 /// When an event was received, from the service's clocks.

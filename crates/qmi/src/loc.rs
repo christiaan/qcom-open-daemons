@@ -132,8 +132,9 @@ pub mod health {
 
 /// `QmiLocNavigationData`: which orbit data the engine has for a
 /// satellite ([`SvInfo::nav_data`], valid with [`sv_valid::SVINFO_MASK`]).
-/// libqmi documents these as enum values, not bits; not checked against a
-/// modem yet.
+/// libqmi documents these as enum values; other descriptions of LOC treat
+/// the byte as a bit mask (bit 0 ephemeris, bit 1 almanac). Not checked
+/// against a modem yet.
 pub mod nav_data {
     pub const HAS_EPHEMERIS: u8 = 0;
     pub const HAS_ALMANAC: u8 = 1;

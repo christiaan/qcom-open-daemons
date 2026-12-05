@@ -30,25 +30,32 @@ Mapping choices worth knowing:
   `preferredAccuracyMeters`, `preferredTimeMs` and `lowPowerMode` have no
   LOC Start TLV and are ignored. Each start gets a new LOC session id
   (1..255); reports for other ids are dropped. A new position mode while
-  running restarts the session.
+  running restarts the session (the same one again changes nothing).
 - Recovery: `ServiceGone` forgets the modem's session and registration;
   `ServiceUp` registers again and, if the framework still wants a
   session, sets the mode and starts it. A failed command
   (`CommandFailed`) never retries by itself; `wants_retry()` tells the
-  service to apply `Retry` after a back-off.
+  service to apply `Retry` after a back-off. A session whose Stop failed,
+  or whose Start failed (it may have started anyway), is stopped by the
+  next retry or start, at most 3 Stops, so the engine isn't left running.
 - Location: only final fixes (`SUCCESS`) with a latitude in ±90 and a
   longitude in ±180. Optional fields need a finite value (accuracies not
   negative), accuracies only with their value; bearing into 0..360; an
   altitude the modem only assumed isn't reported. Time: the report's UTC,
-  else GPS week/time of week minus its leap seconds, else the wall clock;
+  else GPS week/time of week minus its leap seconds, else the wall clock
+  (times before 1980 count as missing);
   `elapsedRealtime` = when the indication arrived.
 - Satellites: LOC system to `GnssConstellationType` (COMPASS and BDS are
-  both BeiDou). Ids in NMEA-style numbering (SBAS 33-64, GLONASS 65-96,
+  both BeiDou). Ids in NMEA-style numbering (SBAS 33-64, GLONASS 65-89,
   BeiDou 201-263, Galileo 301-336, QZSS 1-10) and in Android's ranges are
   both accepted; others are dropped. C/N0, elevation and azimuth are 0
   when not reported; `basebandCN0DbHz` = C/N0 (LOC has one value).
-  `USED_IN_FIX` from the last fix's used-satellite list, matched on LOC
-  ids. Ephemeris/almanac flags from the navigation data, per libqmi's enum.
+  `USED_IN_FIX` from the last fix's used-satellite list (bare LOC ids),
+  only when every satellite in the report has an id that is unique across
+  systems (GPS 1-32, SBAS 33-64, GLONASS 65-96, QZSS 193-200, BeiDou
+  201-263, Galileo 301-336); with per-system ids nothing is marked. No
+  ephemeris/almanac flags yet (libqmi's enum reading of the navigation
+  data byte conflicts with a bit-mask reading).
 - NMEA: one callback per sentence, `$...*hh` with a valid checksum only,
   CR LF appended; timestamp = wall clock in ms.
 - Privacy: latitude, longitude, altitude and NMEA sentences are
@@ -98,10 +105,10 @@ check, logging only non-positional values:
 
 - the raw LOC satellite ids per system (min/max), to confirm the
   numbering `sv::android_svid` accepts, and that `satellites_used` uses
-  the same ids as the SV list;
-- the navigation-data values of tracked satellites after a fix (mostly
-  ephemeris expected; if mostly "almanac", libqmi's enum is the wrong way
-  round);
+  the same ids as the SV list (else no satellite gets `USED_IN_FIX`);
+- the navigation-data byte of tracked satellites after a fix, with the
+  SV-info-mask valid bit: values 0/1 only fit libqmi's enum, 0-3 a bit
+  mask (bit 0 ephemeris, bit 1 almanac); then add the flags in `sv`;
 - the Position Report's horizontal/vertical confidence TLVs (0x16, 0x1d):
   Android wants 68%; if the modem uses another level, scale the
   accuracies;
