@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+rust_library {
+    name: "libgnss_core_rust",
+    crate_name: "gnss_core",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["libqmi_rust"],
+    vendor: true,
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "libgnss_core_rust_test",
+    crate_name: "gnss_core",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libqmi_rust",
+        "libqrtr_rust",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+}
