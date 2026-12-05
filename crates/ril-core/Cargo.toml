@@ -1,0 +1,13 @@
+[package]
+name = "ril-core"
+version = "0.1.0"
+description = "Radio HAL state: QMI DMS, UIM and NAS mapped to Android's radio AIDL model."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ril_core"
+
+[dependencies]
+qmi = { path = "../qmi" }
