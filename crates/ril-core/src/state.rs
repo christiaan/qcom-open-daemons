@@ -17,12 +17,16 @@ pub enum Event {
     OperatingMode(u8),
     /// UIM Get Card Status response or Card Status indication.
     CardStatus(uim::CardStatus),
-    /// The contents of EF ICCID were read (see [`RilState::iccid_needed`]);
-    /// `None` if the read failed or held no ICCID.
-    Iccid(Option<Sensitive<String>>),
+    /// The result of the EF ICCID read that [`RilState::take_iccid_request`]
+    /// asked for, with its token; `None` if the read failed or held no
+    /// ICCID. A result for a card that has since left is dropped.
+    Iccid(CardToken, Option<Sensitive<String>>),
     /// NAS Get Serving System response or Serving System indication.
+    /// Ignored while the radio isn't on (see
+    /// [`Notification::RadioStateChanged`]).
     ServingSystem(nas::ServingSystem),
-    /// NAS Get Signal Info response or Signal Info indication.
+    /// NAS Get Signal Info response or Signal Info indication. Ignored
+    /// while the radio isn't on.
     SignalInfo(nas::SignalInfo),
     /// The modem's QMI services left (QRTR `DEL_SERVER`, a modem restart).
     /// The service reconnects and replays the start-up queries
@@ -61,7 +65,11 @@ impl Event {
 /// `get{Voice,Data}RegistrationState` and `getOperator`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notification {
-    /// `IRadioModemIndication.radioStateChanged`.
+    /// `IRadioModemIndication.radioStateChanged`. When the state is `On`,
+    /// the service also sends NAS Get Serving System and Get Signal Info
+    /// and applies the answers: NAS indications that came before DMS
+    /// reported the radio on (QMI services' messages aren't ordered with
+    /// each other) were dropped.
     RadioStateChanged(RadioState),
     /// `IRadioSimIndication.simStatusChanged`.
     SimStatusChanged,
@@ -70,11 +78,6 @@ pub enum Notification {
     /// `IRadioNetworkIndication.currentSignalStrength`.
     CurrentSignalStrength(SignalStrength),
 }
-
-static NO_REGISTRATION: std::sync::LazyLock<Registration> =
-    std::sync::LazyLock::new(Registration::default);
-static NO_SIGNAL: std::sync::LazyLock<SignalStrength> =
-    std::sync::LazyLock::new(SignalStrength::default);
 
 /// Per-slot settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +90,11 @@ pub struct Config {
     pub emergency_calls: bool,
 }
 
+/// Names one inserted card, so that an ICCID read for it can't be applied
+/// to a card inserted later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardToken(u32);
+
 /// One slot's radio state, as `IRadioModem`, `IRadioSim` and
 /// `IRadioNetwork` report it. Starts unavailable with an unknown card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +102,12 @@ pub struct RilState {
     config: Config,
     radio: RadioState,
     card: Option<CardStatus>,
+    /// Bumped each time a card becomes present.
+    card_gen: u32,
+    /// An ICCID read was handed out for the present card.
+    iccid_requested: bool,
+    /// The last serving system, while the radio is on.
+    serving_system: Option<nas::ServingSystem>,
     registration: Registration,
     signal: SignalStrength,
 }
@@ -104,6 +118,9 @@ impl RilState {
             config,
             radio: RadioState::Unavailable,
             card: None,
+            card_gen: 0,
+            iccid_requested: false,
+            serving_system: None,
             registration: Registration::default(),
             signal: SignalStrength::default(),
         }
@@ -120,36 +137,40 @@ impl RilState {
         match event {
             Event::OperatingMode(mode) => self.set_radio(modem::radio_state(mode)),
             Event::CardStatus(s) => {
-                // The ICCID read earlier still holds while the card stays
-                // present; a removed or failed card loses it.
-                let iccid = self
-                    .card
-                    .as_ref()
-                    .filter(|c| c.card_state == card::STATE_PRESENT)
-                    .and_then(|c| c.iccid.clone());
+                let was_present = self.card_present();
                 let mut new = sim::card_status(&s, self.config.slot, None);
                 if new.card_state == card::STATE_PRESENT {
-                    new.iccid = iccid;
+                    if was_present {
+                        // Same card: the ICCID read earlier still holds.
+                        new.iccid = self.card.as_ref().and_then(|c| c.iccid.clone());
+                    } else {
+                        self.card_gen = self.card_gen.wrapping_add(1);
+                        self.iccid_requested = false;
+                    }
                 }
                 self.card = Some(new);
             }
-            Event::Iccid(iccid) => {
-                if let Some(c) = self
-                    .card
-                    .as_mut()
-                    .filter(|c| c.card_state == card::STATE_PRESENT)
-                {
-                    c.iccid = iccid;
+            Event::Iccid(token, iccid) => {
+                if token == CardToken(self.card_gen) && self.card_present() {
+                    if let (Some(c), Some(iccid)) = (self.card.as_mut(), iccid) {
+                        c.iccid = Some(iccid);
+                    }
                 }
             }
-            // Kept while the radio is off too: indications from different
-            // QMI services can arrive out of order, so NAS may report the
-            // registration before DMS reports the radio on. Android sees
-            // them only while it is on (see `view`).
-            Event::ServingSystem(ss) => {
+            Event::ServingSystem(ss) if self.radio == RadioState::On => {
+                // A Serving System indication may leave out optional TLVs
+                // that didn't change; fill them from the last one.
+                let ss = match self.serving_system.take() {
+                    Some(prev) => network::merge_serving_system(&prev, ss),
+                    None => ss,
+                };
                 self.registration = network::registration(&ss, self.config.emergency_calls);
+                self.serving_system = Some(ss);
             }
-            Event::SignalInfo(si) => self.signal = network::signal_strength(&si),
+            Event::SignalInfo(si) if self.radio == RadioState::On => {
+                self.signal = network::signal_strength(&si)
+            }
+            Event::ServingSystem(_) | Event::SignalInfo(_) => {}
             Event::ModemGone => {
                 self.set_radio(RadioState::Unavailable);
                 self.card = None;
@@ -173,20 +194,22 @@ impl RilState {
         out
     }
 
-    /// What Android sees: no service and no signal unless the radio is on.
+    /// What Android sees: radio state, registration, signal.
     fn view(&self) -> (RadioState, &Registration, &SignalStrength) {
-        if self.radio == RadioState::On {
-            (self.radio, &self.registration, &self.signal)
-        } else {
-            (self.radio, &NO_REGISTRATION, &NO_SIGNAL)
-        }
+        (self.radio, &self.registration, &self.signal)
+    }
+
+    fn card_present(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|c| c.card_state == card::STATE_PRESENT)
     }
 
     fn set_radio(&mut self, new: RadioState) {
-        // Leaving "on" makes what NAS reported stale: forget it, so it
-        // isn't shown again when the radio comes back before NAS reports
-        // anew.
-        if self.radio == RadioState::On && new != RadioState::On {
+        // Without the radio on there is no service and no signal, and
+        // what NAS said before is stale.
+        if new != RadioState::On {
+            self.serving_system = None;
             self.registration = Registration::default();
             self.signal = SignalStrength::default();
         }
@@ -208,33 +231,38 @@ impl RilState {
         self.card.as_ref()
     }
 
-    /// A card is present but its ICCID hasn't been read: the service should
-    /// read EF ICCID (0x2FE2, transparent, in the card's master file) and
-    /// pass the result to [`sim::iccid_from_ef`] and [`Event::Iccid`].
-    pub fn iccid_needed(&self) -> bool {
-        self.card
-            .as_ref()
-            .is_some_and(|c| c.card_state == card::STATE_PRESENT && c.iccid.is_none())
+    /// Whether the service should read EF ICCID (0x2FE2, transparent, in
+    /// the card's master file) now: a card is present whose ICCID hasn't
+    /// been asked for yet. Hands out each card's read once, so a failed
+    /// read isn't retried in a loop (the card's next insertion asks
+    /// again). Pass the bytes through [`sim::iccid_from_ef`] and apply
+    /// [`Event::Iccid`] with the returned token.
+    pub fn take_iccid_request(&mut self) -> Option<CardToken> {
+        if !self.card_present() || self.iccid_requested {
+            return None;
+        }
+        self.iccid_requested = true;
+        Some(CardToken(self.card_gen))
     }
 
     /// `getVoiceRegistrationState`.
     pub fn voice_registration(&self) -> &RegStateResult {
-        &self.view().1.voice
+        &self.registration.voice
     }
 
     /// `getDataRegistrationState`.
     pub fn data_registration(&self) -> &RegStateResult {
-        &self.view().1.data
+        &self.registration.data
     }
 
     /// `getOperator`; `None` answers with three empty strings.
     pub fn operator(&self) -> Option<&OperatorInfo> {
-        self.view().1.operator.as_ref()
+        self.registration.operator.as_ref()
     }
 
     /// `getSignalStrength`.
     pub fn signal_strength(&self) -> &SignalStrength {
-        self.view().2
+        &self.signal
     }
 }
 
@@ -339,7 +367,7 @@ mod tests {
             s.apply(mode(dms::operating_mode::LOW_POWER)),
             vec![RadioStateChanged(RadioState::Off)]
         );
-        // Signal and serving system while off: kept, not shown.
+        // Signal and serving system while off are dropped.
         assert_eq!(s.apply(event(service::NAS, &lte_signal(-95))), vec![]);
         assert_eq!(s.apply(event(service::NAS, &lte_registered())), vec![]);
         assert_eq!(s.operator(), None);
@@ -349,10 +377,11 @@ mod tests {
             s.apply(event(service::UIM, &usim(app_state::DETECTED))),
             vec![SimStatusChanged]
         );
-        assert!(s.iccid_needed());
+        let token = s.take_iccid_request().expect("ICCID read");
+        assert_eq!(s.take_iccid_request(), None);
         let iccid = sim::iccid_from_ef(&[0x98, 0x13, 0, 0, 0, 0, 0, 0, 0, 0xf1]);
-        assert_eq!(s.apply(Event::Iccid(iccid)), vec![SimStatusChanged]);
-        assert!(!s.iccid_needed());
+        assert_eq!(s.apply(Event::Iccid(token, iccid)), vec![SimStatusChanged]);
+        assert_eq!(s.take_iccid_request(), None);
         assert_eq!(
             s.apply(event(service::UIM, &usim(app_state::READY))),
             vec![SimStatusChanged]
@@ -370,21 +399,22 @@ mod tests {
             vec![]
         );
 
-        // DMS reports "online" after NAS reported the registration: it shows
-        // up together with the radio state.
-        let n = s.apply(mode(dms::operating_mode::ONLINE));
+        // Online; the service then asks NAS for the serving system and
+        // signal again.
         assert_eq!(
-            n[..2],
-            [RadioStateChanged(RadioState::On), NetworkStateChanged]
+            s.apply(mode(dms::operating_mode::ONLINE)),
+            vec![RadioStateChanged(RadioState::On)]
         );
-        assert_eq!(n.len(), 3);
-        assert_eq!(s.apply(event(service::NAS, &lte_registered())), vec![]);
+        assert_eq!(
+            s.apply(event(service::NAS, &lte_registered())),
+            vec![NetworkStateChanged]
+        );
         assert_eq!(s.voice_registration().reg_state, RegState::RegHome);
         assert_eq!(s.data_registration().rat, RadioTechnology::Lte);
         assert_eq!(s.operator().unwrap().alpha_long, "KPN");
         assert_eq!(s.apply(event(service::NAS, &lte_registered())), vec![]);
 
-        assert_eq!(s.signal_strength().lte.rsrp, 95);
+        assert_eq!(s.signal_strength().lte.rsrp, VALUE_UNAVAILABLE);
         let n = s.apply(event(service::NAS, &lte_signal(-105)));
         let [CurrentSignalStrength(sig)] = &n[..] else {
             panic!("{n:?}")
@@ -440,15 +470,75 @@ mod tests {
             ]
         );
         assert_eq!(s.card_status(), None);
-        assert!(!s.iccid_needed());
+        assert_eq!(s.take_iccid_request(), None);
         assert_eq!(s.apply(Event::ModemGone), vec![]);
+        // NAS data from before the restart isn't shown after it.
+        s.apply(event(service::NAS, &lte_registered()));
+        assert_eq!(
+            s.apply(mode(dms::operating_mode::ONLINE)),
+            vec![RadioStateChanged(RadioState::On)]
+        );
+        assert_eq!(s.operator(), None);
+    }
+
+    #[test]
+    fn partial_serving_system_indication() {
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        let roaming_on = serving_system_msg(
+            true,
+            registration_state::REGISTERED,
+            attach_state::DETACHED,
+            attach_state::ATTACHED,
+            &[radio_interface::LTE],
+            Some(roaming::ON),
+            &[11],
+            Some((262, 1, "Telekom")),
+            Some(service_status::AVAILABLE),
+        );
+        s.apply(event(service::NAS, &roaming_on));
+        assert_eq!(s.voice_registration().reg_state, RegState::RegRoaming);
+        // Only TLV 0x01 (and the TAC the helper always adds): PLMN and
+        // roaming stay, so nothing Android sees changed.
+        let partial = serving_system_msg(
+            true,
+            registration_state::REGISTERED,
+            attach_state::DETACHED,
+            attach_state::ATTACHED,
+            &[radio_interface::LTE],
+            None,
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(s.apply(event(service::NAS, &partial)), vec![]);
+        assert_eq!(s.voice_registration().reg_state, RegState::RegRoaming);
+        assert_eq!(s.data_registration().registered_plmn, "26201");
+        assert_eq!(s.operator().unwrap().alpha_long, "Telekom");
+        // Lost service: nothing carried over.
+        let searching = serving_system_msg(
+            true,
+            registration_state::SEARCHING,
+            0,
+            0,
+            &[],
+            None,
+            &[],
+            None,
+            None,
+        );
+        s.apply(event(service::NAS, &searching));
+        assert_eq!(s.operator(), None);
+        assert_eq!(s.data_registration().registered_plmn, "");
     }
 
     #[test]
     fn card_removed_loses_iccid() {
         let mut s = RilState::new(Config::default());
         s.apply(event(service::UIM, &usim(app_state::READY)));
-        s.apply(Event::Iccid(sim::iccid_from_ef(&[0x98, 0x13])));
+        let first = s.take_iccid_request().unwrap();
+        s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13])));
+        assert!(s.card_status().unwrap().iccid.is_some());
         let absent = card_status_msg(
             MessageType::Indication,
             0xffff,
@@ -461,12 +551,27 @@ mod tests {
         assert_eq!(s.card_status().unwrap().card_state, card::STATE_ABSENT);
         // An ICCID read result for a card that's gone is dropped.
         assert_eq!(
-            s.apply(Event::Iccid(sim::iccid_from_ef(&[0x98, 0x13]))),
+            s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13]))),
             vec![]
         );
+        // Another card: a late result for the first one doesn't stick.
         s.apply(event(service::UIM, &usim(app_state::READY)));
         assert_eq!(s.card_status().unwrap().iccid, None);
-        assert!(s.iccid_needed());
+        let second = s.take_iccid_request().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13]))),
+            vec![]
+        );
+        // A failed read: no retry loop, and a known ICCID isn't wiped.
+        assert_eq!(s.apply(Event::Iccid(second, None)), vec![]);
+        assert_eq!(s.take_iccid_request(), None);
+        s.apply(Event::Iccid(second, sim::iccid_from_ef(&[0x98, 0x23])));
+        assert_eq!(s.apply(Event::Iccid(second, None)), vec![]);
+        assert_eq!(
+            s.card_status().unwrap().iccid.as_ref().unwrap().expose(),
+            "8932"
+        );
     }
 
     #[test]

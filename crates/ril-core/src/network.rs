@@ -13,7 +13,7 @@
 use crate::aidl::{
     CellIdentity, CellIdentityFields, GsmSignalStrength, LteSignalStrength, NrSignalStrength,
     OperatorInfo, RadioTechnology, RegState, RegStateResult, SignalStrength, WcdmaSignalStrength,
-    VALUE_UNAVAILABLE,
+    VALUE_UNAVAILABLE, VALUE_UNAVAILABLE_LONG,
 };
 use qmi::nas::{
     attach_state, radio_interface, registration_state, roaming, service_status, ServingSystem,
@@ -111,6 +111,33 @@ pub fn plmn_numeric(mcc: u16, mnc: u16, three_digit_mnc: Option<bool>) -> Option
         format!("{mnc:03}")
     };
     Some((format!("{mcc:03}"), mnc))
+}
+
+/// `new` with the optional TLVs it leaves out taken from `prev`, when both
+/// describe the same registration (TLV 0x01's state and radio
+/// interfaces; attach states may differ): a Serving System indication may carry only what changed.
+/// (Not checked on doha's modem yet; harmless if its indications are
+/// complete.) Anything else, e.g. a move to another RAT, is taken as it
+/// is.
+pub fn merge_serving_system(prev: &ServingSystem, mut new: ServingSystem) -> ServingSystem {
+    let (p, n) = (&prev.registration, &new.registration);
+    if p.state != n.state || p.radio_interfaces != n.radio_interfaces {
+        return new;
+    }
+    fn fill<T: Clone>(field: &mut Option<T>, prev: &Option<T>) {
+        if field.is_none() {
+            field.clone_from(prev);
+        }
+    }
+    fill(&mut new.roaming, &prev.roaming);
+    fill(&mut new.data_capabilities, &prev.data_capabilities);
+    fill(&mut new.plmn, &prev.plmn);
+    fill(&mut new.detailed_status, &prev.detailed_status);
+    fill(&mut new.lac, &prev.lac);
+    fill(&mut new.cell_id, &prev.cell_id);
+    fill(&mut new.lte_tac, &prev.lte_tac);
+    fill(&mut new.mnc_three_digits, &prev.mnc_three_digits);
+    new
 }
 
 /// Maps a Get Serving System response or Serving System indication.
@@ -227,20 +254,23 @@ fn cell_identity(
     mnc: &str,
     operator_names: OperatorInfo,
 ) -> CellIdentity {
-    let lte_like = matches!(rat, RadioTechnology::Lte | RadioTechnology::Nr);
-    let area = if lte_like {
-        ss.lte_tac.map(|t| *t.expose() as i32)
+    // NR's TAC (24 bits) and NCI (36 bits, unavailable is LONG_MAX) aren't
+    // in these TLVs: the LTE TAC and 32-bit cell id don't apply.
+    let (area, cell) = match rat {
+        RadioTechnology::Nr => (None, None),
+        RadioTechnology::Lte => (ss.lte_tac.map(|t| *t.expose() as i32), ss.cell_id),
+        _ => (ss.lac.map(|l| *l.expose() as i32), ss.cell_id),
+    };
+    let cell_unavailable = if rat == RadioTechnology::Nr {
+        VALUE_UNAVAILABLE_LONG
     } else {
-        ss.lac.map(|l| *l.expose() as i32)
+        VALUE_UNAVAILABLE as i64
     };
     let f = CellIdentityFields {
         mcc: mcc.to_string(),
         mnc: mnc.to_string(),
         area: Sensitive::new(area.unwrap_or(VALUE_UNAVAILABLE)),
-        cell: Sensitive::new(
-            ss.cell_id
-                .map_or(VALUE_UNAVAILABLE as i64, |c| *c.expose() as i64),
-        ),
+        cell: Sensitive::new(cell.map_or(cell_unavailable, |c| *c.expose() as i64)),
         operator_names,
     };
     match rat {
@@ -260,9 +290,23 @@ fn cell_identity(
 }
 
 /// RSSI in dBm to ASU (TS 27.007 8.5: 0 is -113 dBm or less, 31 is -51
-/// dBm or more, 2 dB steps).
+/// dBm or more, 2 dB steps). 0 dBm and above isn't a measurement (the
+/// modem's "none" value): unavailable, not full bars.
 fn rssi_asu(dbm: i8) -> i32 {
+    if dbm >= 0 {
+        return VALUE_UNAVAILABLE;
+    }
     ((dbm as i32 + 113) / 2).clamp(0, 31)
+}
+
+/// An SNR in 0.1 dB: clamped to `lo..=hi` when plausible (-30 to 50 dB),
+/// unavailable otherwise (e.g. -32768, a "none" value).
+fn snr_tenths(v: i16, lo: i32, hi: i32) -> i32 {
+    if (-300..=500).contains(&v) {
+        (v as i32).clamp(lo, hi)
+    } else {
+        VALUE_UNAVAILABLE
+    }
 }
 
 /// `-v` clamped to `lo..=hi`, or unavailable for values outside `valid`
@@ -303,7 +347,7 @@ pub fn signal_strength(si: &SignalInfo) -> SignalStrength {
             signal_strength: rssi_asu(l.rssi),
             rsrp: negated(l.rsrp as i32, -200..=-1, 44, 140),
             rsrq: negated(l.rsrq as i32, -40..=-1, 3, 20),
-            rssnr: (l.snr as i32).clamp(-200, 300),
+            rssnr: snr_tenths(l.snr, -200, 300),
             ..Default::default()
         };
     }
@@ -314,7 +358,10 @@ pub fn signal_strength(si: &SignalInfo) -> SignalStrength {
                 .nr5g_rsrq
                 .map_or(VALUE_UNAVAILABLE, |q| negated(q as i32, -43..=20, -20, 43)),
             // 0.1 dB to dB.
-            ss_sinr: (n.snr as i32 / 10).clamp(-23, 40),
+            ss_sinr: match snr_tenths(n.snr, -230, 400) {
+                VALUE_UNAVAILABLE => VALUE_UNAVAILABLE,
+                v => v / 10,
+            },
             ..Default::default()
         };
     }
@@ -566,6 +613,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nr_cell_identity_unavailable() {
+        let m = serving_system_msg(
+            false,
+            registration_state::REGISTERED,
+            attach_state::ATTACHED,
+            attach_state::ATTACHED,
+            &[radio_interface::NR5G],
+            None,
+            &[],
+            Some((204, 8, "")),
+            None,
+        );
+        let r = registration(&ss(&m), false);
+        let CellIdentity::Nr(c) = &r.data.cell_identity else {
+            panic!()
+        };
+        // The LTE TAC in the message isn't used for NR.
+        assert_eq!(*c.area.expose(), VALUE_UNAVAILABLE);
+        assert_eq!(*c.cell.expose(), VALUE_UNAVAILABLE_LONG);
+    }
+
+    #[test]
     fn registered_without_known_rat_is_unknown() {
         let m = serving_system_msg(
             false,
@@ -619,6 +688,29 @@ pub(crate) mod tests {
         assert_eq!(
             (s.lte.rsrp, s.lte.rsrq),
             (VALUE_UNAVAILABLE, VALUE_UNAVAILABLE)
+        );
+        // RSSI 0 (no measurement) isn't full bars; SNR -32768 is none.
+        assert_eq!(s.lte.signal_strength, VALUE_UNAVAILABLE);
+        assert_eq!(s.lte.rssnr, 0);
+        let mut t = vec![0x14, 6, 0, (-80i8) as u8, (-10i8) as u8];
+        t.extend_from_slice(&(-100i16).to_le_bytes());
+        t.extend_from_slice(&i16::MIN.to_le_bytes());
+        assert_eq!(
+            signal_strength(&signal_msg(&t)).lte.rssnr,
+            VALUE_UNAVAILABLE
+        );
+        let mut t = vec![0x17, 4, 0];
+        t.extend_from_slice(&(-100i16).to_le_bytes());
+        t.extend_from_slice(&i16::MIN.to_le_bytes());
+        assert_eq!(
+            signal_strength(&signal_msg(&t)).nr.ss_sinr,
+            VALUE_UNAVAILABLE
+        );
+        assert_eq!(
+            signal_strength(&signal_msg(&[0x12, 1, 0, 0]))
+                .gsm
+                .signal_strength,
+            VALUE_UNAVAILABLE
         );
     }
 
