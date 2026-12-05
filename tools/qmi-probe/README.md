@@ -77,9 +77,16 @@ adb shell /data/local/tmp/qmi-probe gnss 120
 adb shell /data/local/tmp/qmi-probe radio off
 ```
 
-`radio on` with a SIM in lets the modem attach to LTE (allowed with
-either SIM per doha_android's CLAUDE.md); no data reaches Android, since
-nothing starts a WDS call and there is no IPA/rmnet path yet.
+`radio on` with a SIM in lets the modem attach to LTE, and an LTE attach
+brings up the default bearer on the network side even though no data
+reaches Android (nothing starts a WDS call, there is no IPA/rmnet path
+yet). So run it only with the SIM that doha_android's CLAUDE.md allows
+mobile data on. The mainline product has no telephony framework, so
+`getprop gsm.sim.operator.alpha` is empty there: check which SIM is in
+before flashing it, or physically.
+
+`watch` sets Signal Info thresholds first (RSSI and RSRP every 10 dB):
+the modem sends no Signal Info indications without them.
 
 What the run settles (written from libqmi's JSON and its published enum
 documentation, not checked against this modem yet):

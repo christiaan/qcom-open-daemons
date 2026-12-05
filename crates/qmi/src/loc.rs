@@ -328,19 +328,19 @@ impl<T: Transport> Loc<T> {
     }
 
     /// Sets the operation mode and waits up to `timeout` (in all) for the
-    /// outcome indication; returns its [`status`]. Other indications that
-    /// arrive meanwhile stay queued.
+    /// outcome indication; returns its [`status`]. An outcome left queued
+    /// by an earlier call that timed out is dropped first, see
+    /// [`crate::Client::call_and_wait`]. Other indications that arrive
+    /// meanwhile go to the handler if one is set, else stay queued.
     pub fn set_operation_mode(&mut self, mode: u32, timeout: Duration) -> Result<u32, Error> {
-        let deadline = std::time::Instant::now() + timeout;
-        self.client.call(
-            msg::SET_OPERATION_MODE,
-            &set_operation_mode_request(mode),
-            timeout,
-        )?;
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
         let ind = self
             .client
-            .wait_for_indication(msg::SET_OPERATION_MODE, left)?
+            .call_and_wait(
+                msg::SET_OPERATION_MODE,
+                &set_operation_mode_request(mode),
+                msg::SET_OPERATION_MODE,
+                timeout,
+            )?
             .ok_or(Error::Timeout)?;
         Ok(indication_status(&ind)?)
     }
@@ -431,6 +431,53 @@ mod tests {
             loc.set_operation_mode(operation_mode::STANDALONE, T),
             Err(Error::Timeout)
         ));
+    }
+
+    #[test]
+    fn stale_outcome_is_dropped() {
+        let mock = service(vec![(
+            msg::SET_OPERATION_MODE,
+            vec![],
+            vec![(msg::SET_OPERATION_MODE, vec![0x01, 4, 0, 0, 0, 0, 0])],
+        )]);
+        // The outcome of an earlier call that timed out, already queued.
+        mock.push(
+            SERVER,
+            indication(msg::SET_OPERATION_MODE, &[0x01, 4, 0, 5, 0, 0, 0]),
+        );
+        let mut loc = Loc::new(Client::new(&mock, SERVER));
+        assert!(loc.client().process(Some(T)).unwrap());
+        assert_eq!(
+            loc.set_operation_mode(operation_mode::STANDALONE, T)
+                .unwrap(),
+            status::SUCCESS
+        );
+    }
+
+    #[test]
+    fn outcome_before_response_not_lost_to_handler() {
+        use crate::message::Header;
+        use std::sync::{Arc, Mutex};
+        let mock = crate::transport::mock::Mock::default();
+        mock.respond_with(|_, req| {
+            let h = Header::decode(req).unwrap();
+            vec![
+                (SERVER, indication(msg::NMEA, &[0x01, 1, 0, 0])),
+                (SERVER, indication(h.msg_id, &[0x01, 4, 0, 0, 0, 0, 0])),
+                (SERVER, response(h.txn_id, h.msg_id, &[])),
+            ]
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut loc = Loc::new(Client::new(&mock, SERVER));
+        let s = seen.clone();
+        loc.client()
+            .set_indication_handler(move |m| s.lock().unwrap().push(m.msg_id()));
+        assert_eq!(
+            loc.set_operation_mode(operation_mode::STANDALONE, T)
+                .unwrap(),
+            status::SUCCESS
+        );
+        assert_eq!(*seen.lock().unwrap(), [msg::NMEA]);
     }
 
     fn sv(system: u32, id: u16, status: u32, snr: f32) -> Vec<u8> {

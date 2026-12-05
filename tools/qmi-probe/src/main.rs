@@ -69,6 +69,7 @@ pub fn parse_args(args: &[String]) -> Result<(u64, Command), String> {
     let mut rest: Vec<&str> = Vec::new();
     let mut it = args.iter().map(String::as_str);
     let mut mode = GnssMode::Standalone;
+    let mut mode_given = false;
     while let Some(a) = it.next() {
         match a {
             "-t" => {
@@ -79,6 +80,7 @@ pub fn parse_args(args: &[String]) -> Result<(u64, Command), String> {
                     .ok_or("-t needs a positive number of milliseconds")?;
             }
             "--mode" => {
+                mode_given = true;
                 mode = match it.next() {
                     Some("standalone") => GnssMode::Standalone,
                     Some("default") => GnssMode::Default,
@@ -108,7 +110,7 @@ pub fn parse_args(args: &[String]) -> Result<(u64, Command), String> {
         },
         _ => return Err(USAGE.into()),
     };
-    if mode != GnssMode::Standalone && !matches!(cmd, Command::Gnss { .. }) {
+    if mode_given && !matches!(cmd, Command::Gnss { .. }) {
         return Err("--mode is for gnss only".into());
     }
     Ok((timeout_ms, cmd))
@@ -239,6 +241,17 @@ mod probe {
                 Ok(n) => n,
                 Err(e) => return fail("NAS ", "connect", e),
             };
+            // Without thresholds the modem sends no Signal Info
+            // indications. Every 10 dB, so a reading shows now and then.
+            let th = nas::SignalThresholds {
+                rssi: vec![-110, -100, -90, -80, -70, -60],
+                rsrq: vec![],
+                rsrp: vec![-130, -120, -110, -100, -90, -80, -70],
+            };
+            if let Err(e) = n.config_signal_info(&th, t) {
+                // Not fatal: serving system indications still come.
+                fail("NAS ", "config signal info", e);
+            }
             let reg = nas::IndicationRegistration {
                 serving_system: Some(true),
                 signal_info: Some(true),
@@ -321,8 +334,13 @@ mod probe {
             GnssMode::Keep => None,
         };
         if let Some((name, m)) = op {
+            // A mode the engine refused: don't start a session in
+            // whatever mode it is in (default may use the network).
             match l.set_operation_mode(m, t) {
-                Ok(s) => println!("LOC   operation mode {name}: status {}", loc_status(s)),
+                Ok(loc::status::SUCCESS) => println!("LOC   operation mode {name}: success"),
+                Ok(s) => {
+                    return fail("LOC ", &format!("operation mode {name}"), loc_status(s));
+                }
                 Err(e) => return fail("LOC ", "set operation mode", e),
             }
         }
@@ -358,7 +376,9 @@ mod probe {
                 }
             }
         }
-        if ok {
+        // Stop even after a receive error, so the engine doesn't keep
+        // running; only pointless once the service is gone.
+        if !l.client().is_gone() {
             match l.stop(SESSION, t) {
                 Ok(()) => println!("LOC   session stopped"),
                 Err(e) => ok = fail("LOC ", "stop", e),
@@ -532,6 +552,7 @@ mod tests {
         assert!(parse_args(&args("gnss")).is_err());
         assert!(parse_args(&args("radio")).is_err());
         assert!(parse_args(&args("info --mode default")).is_err());
+        assert!(parse_args(&args("watch 5 --mode standalone")).is_err());
         assert!(parse_args(&args("-t x info")).is_err());
         assert!(parse_args(&args("")).is_err());
     }

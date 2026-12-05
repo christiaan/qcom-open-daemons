@@ -20,6 +20,7 @@ pub mod msg {
     /// Request, response and the indication share the id.
     pub const SERVING_SYSTEM: u16 = 0x0024;
     pub const GET_SIGNAL_INFO: u16 = 0x004f;
+    pub const CONFIG_SIGNAL_INFO: u16 = 0x0050;
     /// Indication.
     pub const SIGNAL_INFO: u16 = 0x0051;
 }
@@ -157,6 +158,35 @@ impl IndicationRegistration {
     }
 }
 
+/// Config Signal Info request: the levels whose crossing sends a Signal
+/// Info indication. The modem sends none until thresholds are set (libqmi
+/// docs). Empty lists are left out (the modem keeps its setting).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignalThresholds {
+    /// TLV 0x10, RSSI in dBm (GSM, WCDMA, LTE).
+    pub rssi: Vec<i8>,
+    /// TLV 0x15, LTE RSRQ in dB.
+    pub rsrq: Vec<i8>,
+    /// TLV 0x16, LTE RSRP in dBm.
+    pub rsrp: Vec<i16>,
+}
+
+impl SignalThresholds {
+    pub fn encode(&self) -> Result<Vec<u8>, crate::EncodeError> {
+        let mut w = TlvWriter::new();
+        if !self.rssi.is_empty() {
+            w.put_var_array(0x10, &self.rssi, LenPrefix::U8);
+        }
+        if !self.rsrq.is_empty() {
+            w.put_var_array(0x15, &self.rsrq, LenPrefix::U8);
+        }
+        if !self.rsrp.is_empty() {
+            w.put_var_array(0x16, &self.rsrp, LenPrefix::U8);
+        }
+        w.finish()
+    }
+}
+
 /// TLV 0x01 of the serving system: registration and attach state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registration {
@@ -221,30 +251,41 @@ pub struct ServingSystem {
     pub lac: Option<Sensitive<u16>>,
     pub cell_id: Option<Sensitive<u32>>,
     pub lte_tac: Option<Sensitive<u16>>,
+    /// TLV 0x27 (indication 0x29): whether [`Plmn::mnc`] has three digits
+    /// (so 1 is `001`, not `01`).
+    pub mnc_three_digits: Option<bool>,
 }
 
 impl ServingSystem {
     /// Parses a Get Serving System response or, if `m` is an indication,
     /// a Serving System indication.
+    ///
+    /// Only TLV 0x01 (registration) must decode. An optional TLV that
+    /// doesn't (a size other than the one libqmi documents, as a newer or
+    /// older modem might send) is left out as if absent, so the
+    /// registration state still gets through.
     pub fn parse(m: &Message) -> Result<Self, DecodeError> {
-        // (detailed status, LAC, cell id, LTE TAC)
-        let (ds, lac, cid, tac) = match m.msg_type() {
-            MessageType::Indication => (0x22, 0x1d, 0x1e, 0x25),
-            _ => (0x21, 0x1c, 0x1d, 0x24),
+        // (detailed status, LAC, cell id, LTE TAC, MNC PCS digit)
+        let (ds, lac, cid, tac, pcs) = match m.msg_type() {
+            MessageType::Indication => (0x22, 0x1d, 0x1e, 0x25, 0x29),
+            _ => (0x21, 0x1c, 0x1d, 0x24, 0x27),
         };
+        fn opt<T>(r: Result<Option<T>, DecodeError>) -> Option<T> {
+            r.ok().flatten()
+        }
         Ok(ServingSystem {
             registration: m.require(0x01)?,
-            roaming: m.get(0x10)?,
-            data_capabilities: m.decode_tlv(0x11, |r| r.var_array(LenPrefix::U8))?,
-            plmn: m.decode_tlv(0x12, |r| {
+            roaming: opt(m.get(0x10)),
+            data_capabilities: opt(m.decode_tlv(0x11, |r| r.var_array(LenPrefix::U8))),
+            plmn: opt(m.decode_tlv(0x12, |r| {
                 Ok(Plmn {
                     mcc: r.read()?,
                     mnc: r.read()?,
                     description: String::from_utf8_lossy(r.prefixed_bytes(LenPrefix::U8)?)
                         .into_owned(),
                 })
-            })?,
-            detailed_status: m.decode_tlv(ds, |r| {
+            })),
+            detailed_status: opt(m.decode_tlv(ds, |r| {
                 Ok(DetailedStatus {
                     status: r.read()?,
                     capability: r.read()?,
@@ -252,10 +293,15 @@ impl ServingSystem {
                     hdr_hybrid: r.read()?,
                     forbidden: r.read()?,
                 })
-            })?,
-            lac: m.get::<u16>(lac)?.map(Sensitive::new),
-            cell_id: m.get::<u32>(cid)?.map(Sensitive::new),
-            lte_tac: m.get::<u16>(tac)?.map(Sensitive::new),
+            })),
+            lac: opt(m.get::<u16>(lac)).map(Sensitive::new),
+            cell_id: opt(m.get::<u32>(cid)).map(Sensitive::new),
+            lte_tac: opt(m.get::<u16>(tac)).map(Sensitive::new),
+            // (MCC, MNC, includes PCS digit)
+            mnc_three_digits: opt(m.decode_tlv(pcs, |r| {
+                let (_, _): (u16, u16) = (r.read()?, r.read()?);
+                r.read::<bool>()
+            })),
         })
     }
 }
@@ -358,6 +404,17 @@ impl<T: Transport> Nas<T> {
         Ok(())
     }
 
+    /// Sets the Signal Info indication thresholds.
+    pub fn config_signal_info(
+        &mut self,
+        th: &SignalThresholds,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client
+            .call(msg::CONFIG_SIGNAL_INFO, &th.encode()?, timeout)?;
+        Ok(())
+    }
+
     pub fn serving_system(&mut self, timeout: Duration) -> Result<ServingSystem, Error> {
         let m = self.client.call(msg::SERVING_SYSTEM, &[], timeout)?;
         Ok(ServingSystem::parse(&m)?)
@@ -399,6 +456,7 @@ mod tests {
             0x1d, 4, 0, 1, 2, 3, 4, // cell id
             0x21, 5, 0, 2, 3, 0, 0, 0, // detailed: available, CS+PS
             0x24, 2, 0, 0x78, 0x56, // TAC
+            0x27, 5, 0, 0x01, 0, 0x01, 0, 1, // MNC has 3 digits
         ]);
         let mock = service(vec![(msg::SERVING_SYSTEM, resp, vec![])]);
         let mut nas = Nas::new(Client::new(&mock, SERVER));
@@ -431,6 +489,7 @@ mod tests {
         assert_eq!(*ss.lac.unwrap().expose(), 0x1234);
         assert_eq!(*ss.cell_id.unwrap().expose(), 0x0403_0201);
         assert_eq!(*ss.lte_tac.unwrap().expose(), 0x5678);
+        assert_eq!(ss.mnc_three_digits, Some(true));
         let dbg = format!("{ss:?}");
         assert!(!dbg.contains("4660") && !dbg.contains("67305985"));
 
@@ -442,6 +501,8 @@ mod tests {
             0x1e, 4, 0, 1, 2, 3, 4, // cell id
             0x22, 5, 0, 1, 1, 0, 0, 0, // detailed: limited, CS
             0x25, 2, 0, 0x78, 0x56, // TAC
+            0x27, 1, 0, 0, // PLMN not changed: not the PCS digit TLV
+            0x29, 5, 0, 0x01, 0, 0x01, 0, 0, // MNC has 2 digits
         ]);
         let m = parsed(MessageType::Indication, msg::SERVING_SYSTEM, &ind);
         let si = ServingSystem::parse(&m).unwrap();
@@ -449,6 +510,18 @@ mod tests {
         assert_eq!(*si.cell_id.unwrap().expose(), 0x0403_0201);
         assert_eq!(*si.lte_tac.unwrap().expose(), 0x5678);
         assert_eq!(si.detailed_status.unwrap().status, service_status::LIMITED);
+        assert_eq!(si.mnc_three_digits, Some(false));
+
+        // An optional TLV of an unexpected size is dropped, the
+        // registration state is kept.
+        let mut odd = common();
+        odd.extend_from_slice(&[0x1c, 3, 0, 0x34, 0x12, 0, 0x21, 4, 0, 2, 3, 0, 0]);
+        let m = parsed(MessageType::Response, msg::SERVING_SYSTEM, &odd);
+        let ss = ServingSystem::parse(&m).unwrap();
+        assert_eq!(ss.registration.state, registration_state::REGISTERED);
+        assert_eq!(ss.lac, None);
+        assert_eq!(ss.detailed_status, None);
+        assert!(ss.plmn.is_some());
     }
 
     #[test]
@@ -476,6 +549,26 @@ mod tests {
             ServingSystem::parse(&m),
             Err(DecodeError::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn signal_thresholds_bytes() {
+        let th = SignalThresholds {
+            rssi: vec![-100, -80],
+            rsrq: vec![],
+            rsrp: vec![-110, -90],
+        };
+        assert_eq!(
+            th.encode().unwrap(),
+            [
+                0x10, 3, 0, 2, 0x9c, 0xb0, //
+                0x16, 5, 0, 2, 0x92, 0xff, 0xa6, 0xff,
+            ]
+        );
+        let mock = service(vec![(msg::CONFIG_SIGNAL_INFO, vec![], vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        nas.config_signal_info(&th, T).unwrap();
+        assert_eq!(sent_payload(&mock, 0).0, msg::CONFIG_SIGNAL_INFO);
     }
 
     #[test]

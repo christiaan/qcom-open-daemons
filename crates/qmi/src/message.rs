@@ -15,6 +15,7 @@
 
 use crate::tlv::{check_tlvs, Decode, Encode, Reader, TlvIter};
 use crate::{DecodeError, EncodeError, Error};
+use std::fmt;
 
 /// Size of the QMI header.
 pub const HEADER_LEN: usize = 7;
@@ -155,10 +156,36 @@ impl Decode for ResponseResult {
 }
 
 /// A QMI message: header and a payload of whole TLVs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the header and each TLV's type and length, never the
+/// values: payloads carry IMSIs, numbers, SMS PDUs and positions.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     header: Header,
     payload: Vec<u8>,
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Id(u8);
+        impl fmt::Debug for Id {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{:#04x}", self.0)
+            }
+        }
+        struct Tlvs<'a>(&'a Message);
+        impl fmt::Debug for Tlvs<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map()
+                    .entries(self.0.tlvs().map(|(t, v)| (Id(t), v.len())))
+                    .finish()
+            }
+        }
+        f.debug_struct("Message")
+            .field("header", &self.header)
+            .field("tlv_lens", &Tlvs(self))
+            .finish()
+    }
 }
 
 impl Message {
@@ -295,6 +322,19 @@ impl Message {
 mod tests {
     use super::*;
     use crate::TlvWriter;
+
+    #[test]
+    fn debug_hides_tlv_values() {
+        let p = TlvWriter::new()
+            .put_bytes(0x01, b"204080000000001")
+            .put(0x10, &7u8)
+            .finish()
+            .unwrap();
+        let m = Message::new(MessageType::Indication, 0, 0x26, p).unwrap();
+        let s = format!("{m:?}");
+        assert!(!s.contains("204080") && !s.contains("50, 48"), "{s}");
+        assert!(s.contains("0x01: 15") && s.contains("0x10: 1"), "{s}");
+    }
 
     #[test]
     fn header_bytes() {

@@ -104,8 +104,15 @@ pub fn describe_serving(ss: &nas::ServingSystem) -> String {
         radios.join(",")
     );
     if let Some(p) = &ss.plmn {
+        // Two MNC digits unless the modem says three; without that TLV a
+        // three-digit MNC under 100 shows one zero short.
+        let digits = if ss.mnc_three_digits == Some(true) {
+            3
+        } else {
+            2
+        };
         s += &format!(
-            ", plmn {:03}/{:02} \"{}\"",
+            ", plmn {:03}/{:0digits$} \"{}\"",
             p.mcc,
             p.mnc,
             printable(&p.description)
@@ -227,6 +234,11 @@ mod tests {
             "registered(1), cs attached(1), ps attached(1), radio [lte(8)], plmn 001/01 \"Test?\", \
              home, cell location present (not shown)"
         );
+        let ss = nas::ServingSystem {
+            mnc_three_digits: Some(true),
+            ..ss
+        };
+        assert!(describe_serving(&ss).contains("plmn 001/001 "));
     }
 
     #[test]

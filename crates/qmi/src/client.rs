@@ -124,18 +124,49 @@ impl<T: Transport> Client<T> {
         Ok(resp)
     }
 
+    /// [`Client::call`] for request `msg_id`, then waits for indication
+    /// `ind_id` carrying its outcome, all within `timeout`; `Ok(None)` when
+    /// the response came but the indication didn't. Services that answer a
+    /// request with a plain response and report the outcome in a later
+    /// indication (QMI LOC) need this.
+    ///
+    /// `ind_id` indications already queued are dropped before sending:
+    /// they belong to an earlier request (one that timed out, say), not to
+    /// this one. Indications carry no transaction id, so a late one that
+    /// arrives after this request was sent can't be told apart. From the
+    /// send on, `ind_id` indications are queued for this call even when a
+    /// handler is set, so one that comes with the response isn't lost to
+    /// the handler.
+    pub fn call_and_wait(
+        &mut self,
+        msg_id: u16,
+        payload: &[u8],
+        ind_id: u16,
+        timeout: Duration,
+    ) -> Result<Option<Message>, Error> {
+        let deadline = Instant::now() + timeout;
+        self.indications.retain(|m| m.msg_id() != ind_id);
+        self.awaiting = Some(ind_id);
+        let r = self.call(msg_id, payload, timeout).and_then(|_| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.wait_for_indication(ind_id, left)
+        });
+        self.awaiting = None;
+        r
+    }
+
     /// Waits up to `timeout` for an indication with id `msg_id` and returns
-    /// it (`Ok(None)` on timeout). Other indications keep their way: to the
-    /// handler if one is set, else to the queue, in order. Services that
-    /// answer a request with a plain response and report the outcome in a
-    /// later indication of the same id (QMI LOC) need this.
+    /// it (`Ok(None)` on timeout); one already queued is returned at once.
+    /// Other indications keep their way: to the handler if one is set, else
+    /// to the queue, in order. For a request whose outcome comes in an
+    /// indication, use [`Client::call_and_wait`].
     pub fn wait_for_indication(
         &mut self,
         msg_id: u16,
         timeout: Duration,
     ) -> Result<Option<Message>, Error> {
         let deadline = Instant::now() + timeout;
-        self.awaiting = Some(msg_id);
+        let outer = self.awaiting.replace(msg_id);
         let r = loop {
             if let Some(i) = self.indications.iter().position(|m| m.msg_id() == msg_id) {
                 break Ok(self.indications.remove(i));
@@ -150,7 +181,7 @@ impl<T: Transport> Client<T> {
                 Err(e) => break Err(e),
             }
         };
-        self.awaiting = None;
+        self.awaiting = outer;
         r
     }
 

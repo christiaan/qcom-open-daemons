@@ -130,8 +130,9 @@ impl EventReport {
     }
 }
 
-/// Raw Send request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Raw Send request. `Debug` shows the PDU's length only: it holds the
+/// recipient's number and the text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawSend<'a> {
     /// [`format`].
     pub format: u8,
@@ -143,6 +144,17 @@ pub struct RawSend<'a> {
     pub link_timer: Option<u8>,
     /// TLV 0x13.
     pub sms_on_ims: Option<bool>,
+}
+
+impl std::fmt::Debug for RawSend<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawSend")
+            .field("format", &self.format)
+            .field("pdu_len", &self.pdu.len())
+            .field("link_timer", &self.link_timer)
+            .field("sms_on_ims", &self.sms_on_ims)
+            .finish()
+    }
 }
 
 impl RawSend<'_> {
@@ -350,6 +362,11 @@ mod tests {
                 0x01, 8, 0, 0x06, 5, 0, 0x00, 0x11, 0x22, 0x33, 0x44, //
                 0x13, 1, 0, 0,
             ]
+        );
+        let dbg = format!("{req:?}");
+        assert!(
+            dbg.contains("pdu_len: 5") && !dbg.contains("17, 34"),
+            "{dbg}"
         );
 
         let mock = crate::transport::mock::Mock::default();
