@@ -71,7 +71,8 @@ cargo test --offline -p radio-hal-open
 
 covers `radio.rs`: start-up with and without a SIM, radio off, ICCID and
 SPN reads, DMS/UIM indications, modem restart, `setRadioPower` (including
-QMI "no effect"), IMEI hiding, file reads and IMSI, PIN results and
+QMI "no effect", an offline or factory-test modem, `DEVICE_NOT_READY`
+retries with backoff, persistent low power through low power), IMEI hiding, file reads and IMSI, PIN results and
 format checks, signal criteria mapping, error mapping.
 
 The binder glue has no host test. `gen/typecheck-android.sh` type-checks

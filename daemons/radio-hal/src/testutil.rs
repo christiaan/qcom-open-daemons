@@ -22,6 +22,8 @@ use std::time::Duration;
 pub struct MockSvc {
     pub addr: Addr,
     replies: RefCell<HashMap<u16, Vec<u8>>>,
+    /// One-shot replies, used before `replies`, in order.
+    once: RefCell<HashMap<u16, VecDeque<Vec<u8>>>>,
     sent: RefCell<Vec<(u16, Vec<u8>)>>,
     inbox: RefCell<VecDeque<(Addr, Vec<u8>)>>,
 }
@@ -31,6 +33,7 @@ impl MockSvc {
         Rc::new(MockSvc {
             addr: Addr::new(1, port),
             replies: RefCell::default(),
+            once: RefCell::default(),
             sent: RefCell::default(),
             inbox: RefCell::default(),
         })
@@ -40,6 +43,16 @@ impl MockSvc {
     /// [`fail`]).
     pub fn reply(&self, id: u16, tlvs: Vec<u8>) {
         self.replies.borrow_mut().insert(id, tlvs);
+    }
+
+    /// Answers the next request `id` (after those queued before) with
+    /// these TLVs, once; then [`MockSvc::reply`]'s answer again.
+    pub fn reply_once(&self, id: u16, tlvs: Vec<u8>) {
+        self.once
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .push_back(tlvs);
     }
 
     /// Queues indication `id`.
@@ -65,6 +78,16 @@ impl MockSvc {
         self.sent.borrow().iter().map(|(id, _)| *id).collect()
     }
 
+    /// The payloads of every request with id `id`, in order.
+    pub fn payloads(&self, id: u16) -> Vec<Vec<u8>> {
+        self.sent
+            .borrow()
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
     /// The last request with id `id`: (id, payload).
     pub fn last(&self, id: u16) -> (u16, Vec<u8>) {
         self.sent
@@ -88,11 +111,13 @@ impl Transport for MockT {
         s.sent
             .borrow_mut()
             .push((req.msg_id(), req.payload().to_vec()));
-        let tlvs = s
-            .replies
-            .borrow()
-            .get(&req.msg_id())
-            .cloned()
+        let once = s
+            .once
+            .borrow_mut()
+            .get_mut(&req.msg_id())
+            .and_then(|q| q.pop_front());
+        let tlvs = once
+            .or_else(|| s.replies.borrow().get(&req.msg_id()).cloned())
             .unwrap_or_else(|| fail(qmi::error_code::NOT_SUPPORTED, &[]));
         let resp = Message::new(MessageType::Response, req.txn_id(), req.msg_id(), tlvs).unwrap();
         s.inbox.borrow_mut().push_back((s.addr, resp.encode()));

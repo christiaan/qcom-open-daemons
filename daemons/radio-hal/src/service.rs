@@ -10,7 +10,7 @@ use qmi::{dms, nas, uim};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one wait for a modem service lasts before it is logged and
 /// started again.
@@ -101,8 +101,13 @@ impl<C: Callbacks + Send> Shared<C> {
                     revents: 0,
                 })
                 .collect();
+            // Wake for a pending radio power retry, else wait for input.
+            let timeout = self.lock().power_retry_due().map_or(-1, |due| {
+                let ms = due.saturating_duration_since(Instant::now()).as_millis();
+                ms.min(i32::MAX as u128) as i32
+            });
             // SAFETY: `pfds` is a valid array of pollfd.
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
@@ -125,6 +130,7 @@ impl<C: Callbacks + Send> Shared<C> {
                 for s in ready {
                     r.process(s);
                 }
+                r.retry_power(Instant::now());
                 r.is_gone()
             };
             if gone {

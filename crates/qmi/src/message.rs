@@ -124,6 +124,9 @@ pub mod error_code {
     pub const INVALID_ARGUMENT: u16 = 48;
     pub const DEVICE_NOT_READY: u16 = 52;
     pub const ENCODING: u16 = 58;
+    /// DMS Set Operating Mode: the modem can't go from its current mode
+    /// to the one asked for (libqmi `INVALID_TRANSITION`, 0x3c).
+    pub const INVALID_TRANSITION: u16 = 60;
     pub const DISABLED: u16 = 69;
     pub const SIM_FILE_NOT_FOUND: u16 = 80;
     pub const ACCESS_DENIED: u16 = 82;

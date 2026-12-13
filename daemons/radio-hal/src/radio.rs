@@ -12,7 +12,7 @@
 //! host against a mock transport.
 
 use qmi::uim;
-use qmi::{dms, error_code, nas, Message, Sensitive, Transport};
+use qmi::{dms, nas, Message, Sensitive, Transport};
 use ril_core::aidl::{
     app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
     SignalStrength,
@@ -21,7 +21,7 @@ use ril_core::pin::{self, Action, PinResult, Which};
 use ril_core::{files, iccio, modem, sim, startup};
 use ril_core::{Config, Event, Notification, RilState};
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one QMI request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,13 +181,29 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
     }
 }
 
-/// A `call` whose failure is only "nothing changed" counts as success.
-fn ok_or_no_effect<V>(r: Result<V, qmi::Error>) -> Result<(), qmi::Error> {
-    match r {
-        Ok(_) => Ok(()),
-        Err(qmi::Error::Qmi(res)) if res.error == error_code::NO_EFFECT => Ok(()),
-        Err(e) => Err(e),
-    }
+/// A pending retry of Set Operating Mode online.
+#[derive(Debug, Clone, Copy)]
+struct PowerRetry {
+    /// 0 for the first retry.
+    attempt: u32,
+    at: Instant,
+}
+
+/// Logs a Get Operating Mode answer with its offline reason and hardware
+/// restriction: what #222's first run lacked to tell offline from factory
+/// test.
+fn log_mode(when: &str, m: &dms::OperatingMode) {
+    info!(
+        "operating mode {when}: {} ({}), offline reason {}, hardware restricted {}",
+        dms::operating_mode::name(m.mode),
+        m.mode,
+        m.offline_reason
+            .map(modem::offline_reason_names)
+            .unwrap_or_else(|| "-".into()),
+        m.hardware_restricted
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-".into()),
+    );
 }
 
 /// One slot. Not thread-safe by itself: the service keeps it behind a
@@ -199,6 +215,12 @@ pub struct Radio<T: Transport, C: Callbacks> {
     card: Option<uim::CardStatus>,
     clients: Option<Clients<T>>,
     baseband: Option<String>,
+    /// The last DMS operating mode seen (Get Operating Mode or Event
+    /// Report), `None` while detached.
+    mode: Option<u8>,
+    /// A `setRadioPower(true)` that the modem answered with
+    /// `DEVICE_NOT_READY`, to try again (ril-core's `modem::retry_delay`).
+    power_retry: Option<PowerRetry>,
     /// The subscription application was ready at the last card status.
     sub_ready: bool,
     thresholds: nas::SignalThresholds,
@@ -212,6 +234,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             card: None,
             clients: None,
             baseband: None,
+            mode: None,
+            power_retry: None,
             sub_ready: false,
             thresholds: startup::signal_thresholds(),
             cb,
@@ -280,7 +304,10 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
         let mut events = Vec::new();
         match c.dms.operating_mode(TIMEOUT) {
-            Ok(m) => events.push(Event::OperatingMode(m.mode)),
+            Ok(m) => {
+                log_mode("at attach", &m);
+                events.push(Event::OperatingMode(m.mode));
+            }
             Err(e) => warn!("DMS Get Operating Mode: {e}"),
         }
         match c.uim.card_status(TIMEOUT) {
@@ -297,6 +324,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// restart): drops the clients; Android sees the radio unavailable.
     pub fn detach(&mut self) {
         self.clients = None;
+        self.power_retry = None;
         self.apply(Event::ModemGone);
     }
 
@@ -364,7 +392,19 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         while let Some(ev) = queue.pop_front() {
             match &ev {
                 Event::CardStatus(cs) => self.card = Some(cs.clone()),
-                Event::ModemGone => self.card = None,
+                Event::ModemGone => {
+                    self.card = None;
+                    self.mode = None;
+                }
+                Event::OperatingMode(m) => {
+                    if self.mode != Some(*m) {
+                        info!("operating mode {} ({m})", dms::operating_mode::name(*m));
+                    }
+                    self.mode = Some(*m);
+                    if *m == dms::operating_mode::ONLINE {
+                        self.power_retry = None;
+                    }
+                }
                 _ => {}
             }
             for n in self.state.apply(ev) {
@@ -508,25 +548,135 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         })
     }
 
-    /// `setRadioPower`: DMS Set Operating Mode, then the mode read back
-    /// (the Event Report indication would say the same).
+    /// `setRadioPower`: DMS Set Operating Mode, after reading the current
+    /// mode: nothing is sent when the modem is already there (radio off
+    /// is satisfied by offline and factory test too, which can't go to
+    /// low power). A failure is judged by ril-core's
+    /// `modem::after_set_failure`: `DEVICE_NOT_READY` answers the error now
+    /// and tries again later ([`Radio::retry_power`]).
     pub fn set_radio_power(&mut self, on: bool) -> i32 {
-        let mode = modem::operating_mode_for_power(on);
-        let c = match self.clients() {
-            Ok(c) => c,
-            Err(e) => return e,
-        };
-        let r = ok_or_no_effect(c.dms.set_operating_mode(mode, TIMEOUT));
-        let now = c.dms.operating_mode(TIMEOUT);
-        if let Ok(m) = now {
-            self.apply(Event::OperatingMode(m.mode));
+        self.power_retry = None;
+        if self.clients.is_none() {
+            return error::RADIO_NOT_AVAILABLE;
         }
-        self.drain();
+        if let Some(m) = self.read_mode() {
+            if modem::power_satisfied(on, m) {
+                self.drain();
+                return error::NONE;
+            }
+        }
+        let (e, outcome) = self.set_mode(modem::operating_mode_for_power(on));
+        if outcome == modem::PowerOutcome::RetryLater {
+            self.schedule_power_retry(0, Instant::now());
+        }
+        e
+    }
+
+    /// When the pending power retry is due, if any; the service loop
+    /// waits at most until then.
+    pub fn power_retry_due(&self) -> Option<Instant> {
+        self.power_retry.map(|r| r.at)
+    }
+
+    /// Sends the pending Set Operating Mode online again if it is due at
+    /// `now`. The result reaches Android as `radioStateChanged`.
+    pub fn retry_power(&mut self, now: Instant) {
+        let Some(r) = self.power_retry else { return };
+        if r.at > now {
+            return;
+        }
+        self.power_retry = None;
+        if self.clients.is_none() {
+            return;
+        }
+        info!("DMS Set Operating Mode online: retry {}", r.attempt + 1);
+        let (_, outcome) = self.set_mode(dms::operating_mode::ONLINE);
+        if outcome == modem::PowerOutcome::RetryLater {
+            self.schedule_power_retry(r.attempt + 1, now);
+        }
+    }
+
+    fn schedule_power_retry(&mut self, attempt: u32, from: Instant) {
+        match modem::retry_delay(attempt) {
+            Some(d) => {
+                self.power_retry = Some(PowerRetry {
+                    attempt,
+                    at: from + d,
+                })
+            }
+            None => warn!(
+                "DMS Set Operating Mode online: modem still not ready after {attempt} retries"
+            ),
+        }
+    }
+
+    /// Get Operating Mode; applies and returns the mode (`None`, logged,
+    /// if the request failed).
+    fn read_mode(&mut self) -> Option<u8> {
+        let r = self.clients.as_mut()?.dms.operating_mode(TIMEOUT);
         match r {
-            Ok(()) => error::NONE,
+            Ok(m) => {
+                self.apply(Event::OperatingMode(m.mode));
+                Some(m.mode)
+            }
             Err(e) => {
-                warn!("DMS Set Operating Mode {mode}: {e}");
-                radio_error_of(&e)
+                warn!("DMS Get Operating Mode: {e}");
+                None
+            }
+        }
+    }
+
+    /// One Set Operating Mode to `target` (through low power first if
+    /// the modem asks for it), the mode read back and applied.
+    fn set_mode(&mut self, target: u8) -> (i32, modem::PowerOutcome) {
+        use modem::PowerOutcome;
+        let mut via_low_power = false;
+        loop {
+            let Some(c) = self.clients.as_mut() else {
+                return (error::RADIO_NOT_AVAILABLE, PowerOutcome::Failed);
+            };
+            let r = c.dms.set_operating_mode(target, TIMEOUT);
+            let now = c.dms.operating_mode(TIMEOUT);
+            let now = match now {
+                Ok(m) => {
+                    if r.is_err() {
+                        log_mode("after a failed Set Operating Mode", &m);
+                    }
+                    self.apply(Event::OperatingMode(m.mode));
+                    Some(m.mode)
+                }
+                Err(_) => None,
+            };
+            self.drain();
+            let e = match r {
+                Ok(()) => return (error::NONE, PowerOutcome::Done),
+                Err(e) => e,
+            };
+            let outcome = match &e {
+                qmi::Error::Qmi(res) => modem::after_set_failure(target, res.error, now),
+                _ => PowerOutcome::Failed,
+            };
+            match outcome {
+                PowerOutcome::Done => return (error::NONE, outcome),
+                PowerOutcome::ViaLowPower if !via_low_power => {
+                    via_low_power = true;
+                    info!("DMS Set Operating Mode {target}: {e}; through low power");
+                    let r = self.clients.as_mut().map(|c| {
+                        c.dms
+                            .set_operating_mode(dms::operating_mode::LOW_POWER, TIMEOUT)
+                    });
+                    if let Some(Err(e)) = r {
+                        warn!("DMS Set Operating Mode 1: {e}");
+                    }
+                }
+                PowerOutcome::ViaLowPower | PowerOutcome::Failed => {
+                    warn!("DMS Set Operating Mode {target}: {e}");
+                    return (radio_error_of(&e), PowerOutcome::Failed);
+                }
+                PowerOutcome::RetryLater => {
+                    warn!("DMS Set Operating Mode {target}: {e} (modem not ready, will retry)");
+                    return (radio_error_of(&e), outcome);
+                }
             }
         }
     }
@@ -708,6 +858,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use qmi::error_code;
     use ril_core::aidl::RegState;
 
     #[test]
@@ -844,29 +995,178 @@ mod tests {
         assert_eq!(r.state().radio_state(), RadioState::On);
     }
 
+    /// Get Operating Mode response TLVs: `mode`, and offline reason
+    /// `reason` if given.
+    fn mode_tlvs(mode: u8, reason: Option<u16>) -> Vec<u8> {
+        let mut v = vec![0x01, 1, 0, mode];
+        if let Some(r) = reason {
+            v.extend_from_slice(&[0x10, 2, 0]);
+            v.extend_from_slice(&r.to_le_bytes());
+        }
+        ok(&v)
+    }
+
+    const SET: u16 = dms::msg::SET_OPERATING_MODE;
+    const GET: u16 = dms::msg::GET_OPERATING_MODE;
+
+    fn set_modes(m: &Modem) -> Vec<u8> {
+        m.dms.payloads(SET).iter().map(|p| p[3]).collect()
+    }
+
     #[test]
     fn set_radio_power() {
+        use dms::operating_mode::*;
         let m = Modem::new();
         m.no_sim_online();
         let mut r = m.radio();
-        m.dms.reply(dms::msg::SET_OPERATING_MODE, ok(&[]));
-        m.dms
-            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        // Online: read, then low power asked for and read back.
+        m.dms.reply_once(GET, mode_tlvs(ONLINE, None));
+        m.dms.reply(SET, ok(&[]));
+        m.dms.reply(GET, mode_tlvs(LOW_POWER, None));
         assert_eq!(r.set_radio_power(false), error::NONE);
         assert_eq!(r.state().radio_state(), RadioState::Off);
-        let (_, p) = m.dms.last(dms::msg::SET_OPERATING_MODE);
-        assert_eq!(p, vec![0x01, 1, 0, dms::operating_mode::LOW_POWER]);
-        // Already in that mode: "no effect" is success.
-        m.dms.reply(
-            dms::msg::SET_OPERATING_MODE,
-            fail(error_code::NO_EFFECT, &[]),
-        );
+        assert_eq!(m.dms.payloads(SET), vec![vec![0x01, 1, 0, LOW_POWER]]);
+        // Already in low power: nothing sent.
         assert_eq!(r.set_radio_power(false), error::NONE);
-        m.dms.reply(
-            dms::msg::SET_OPERATING_MODE,
-            fail(error_code::INTERNAL, &[]),
-        );
+        assert_eq!(set_modes(&m), vec![LOW_POWER]);
+        // "No effect" is success.
+        m.dms.reply_once(SET, fail(error_code::NO_EFFECT, &[]));
+        assert_eq!(r.set_radio_power(true), error::NONE);
+        // Another failure is answered, with no retry.
+        m.dms.reply_once(SET, fail(error_code::INTERNAL, &[]));
         assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
+        assert_eq!(r.power_retry_due(), None);
+    }
+
+    /// #222's first run: the modem answers DMS but isn't online or in low
+    /// power. Android must see the radio off (so it asks for the baseband
+    /// version), and its `setRadioPower(false)` after `rilConnected` must
+    /// succeed without a Set Operating Mode that would fail with
+    /// INVALID_TRANSITION (60).
+    #[test]
+    fn offline_modem_is_off() {
+        use dms::operating_mode::*;
+        for mode in [OFFLINE, FACTORY_TEST] {
+            let m = Modem::new();
+            m.dms.reply(GET, mode_tlvs(mode, Some(0x0002)));
+            m.uim
+                .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+            let mut r = m.radio();
+            assert_eq!(r.state().radio_state(), RadioState::Off);
+            assert!(r.callbacks().log().contains(&Cb::Radio(RadioState::Off)));
+            assert_eq!(r.baseband_version().unwrap(), "MPSS.TEST.1");
+            assert_eq!(r.set_radio_power(false), error::NONE);
+            assert!(m.dms.payloads(SET).is_empty());
+            // Online can't work from there (a reset is needed): one
+            // try, the error answered, no retry.
+            m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+            assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
+            assert_eq!(set_modes(&m), vec![ONLINE]);
+            assert_eq!(r.power_retry_due(), None);
+            assert_eq!(r.state().radio_state(), RadioState::Off);
+        }
+    }
+
+    #[test]
+    fn low_power_refused_from_offline_is_success() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        // Read online, Set low power refused, read back offline.
+        m.dms.reply_once(GET, mode_tlvs(ONLINE, None));
+        m.dms.reply(SET, fail(error_code::INVALID_TRANSITION, &[]));
+        m.dms.reply(GET, mode_tlvs(OFFLINE, None));
+        assert_eq!(r.set_radio_power(false), error::NONE);
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+    }
+
+    /// Set Operating Mode online answered DEVICE_NOT_READY (52): the error
+    /// now, then retries until the modem goes online.
+    #[test]
+    fn online_retried_while_not_ready() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.dms.reply(GET, mode_tlvs(LOW_POWER, None));
+        m.uim
+            .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+        m.nas
+            .reply(nas::msg::SERVING_SYSTEM, ok(&[0x01, 5, 0, 2, 2, 2, 2, 0]));
+        let mut r = m.radio();
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+        assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
+        let due = r.power_retry_due().expect("retry scheduled");
+        // Not due yet: nothing sent.
+        r.retry_power(due - Duration::from_millis(1));
+        assert_eq!(set_modes(&m), vec![ONLINE]);
+        // Still not ready: the next retry waits longer.
+        r.retry_power(due);
+        assert_eq!(set_modes(&m), vec![ONLINE, ONLINE]);
+        let due2 = r.power_retry_due().expect("second retry");
+        assert_eq!(due2, due + Duration::from_secs(2));
+        // Ready.
+        m.dms.reply(SET, ok(&[]));
+        m.dms.reply(GET, mode_tlvs(ONLINE, None));
+        r.callbacks().clear();
+        r.retry_power(due2);
+        assert_eq!(r.state().radio_state(), RadioState::On);
+        assert!(r.callbacks().log().contains(&Cb::Radio(RadioState::On)));
+        assert_eq!(r.power_retry_due(), None);
+        assert!(m.nas.sent_ids().contains(&nas::msg::SERVING_SYSTEM));
+    }
+
+    #[test]
+    fn online_retries_end() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.dms.reply(GET, mode_tlvs(LOW_POWER, None));
+        m.uim
+            .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+        let mut r = m.radio();
+        m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+        r.set_radio_power(true);
+        while let Some(due) = r.power_retry_due() {
+            r.retry_power(due);
+        }
+        // The first try and ten retries.
+        assert_eq!(set_modes(&m).len(), 1 + modem::POWER_RETRIES as usize);
+        // Radio off from Android cancels a pending retry.
+        m.dms
+            .reply_once(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+        r.set_radio_power(true);
+        assert!(r.power_retry_due().is_some());
+        r.set_radio_power(false);
+        assert_eq!(r.power_retry_due(), None);
+        // So does the modem leaving.
+        m.dms
+            .reply_once(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+        r.set_radio_power(true);
+        r.detach();
+        assert_eq!(r.power_retry_due(), None);
+    }
+
+    #[test]
+    fn persistent_low_power_goes_online_through_low_power() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.dms.reply(GET, mode_tlvs(PERSISTENT_LOW_POWER, None));
+        m.uim
+            .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+        m.nas
+            .reply(nas::msg::SERVING_SYSTEM, ok(&[0x01, 5, 0, 2, 2, 2, 2, 0]));
+        let mut r = m.radio();
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        m.dms
+            .reply_once(SET, fail(error_code::INVALID_TRANSITION, &[]));
+        m.dms.reply(SET, ok(&[]));
+        // Read before, read back after the refusal, then online.
+        m.dms.reply_once(GET, mode_tlvs(PERSISTENT_LOW_POWER, None));
+        m.dms.reply_once(GET, mode_tlvs(PERSISTENT_LOW_POWER, None));
+        m.dms.reply(GET, mode_tlvs(ONLINE, None));
+        assert_eq!(r.set_radio_power(true), error::NONE);
+        assert_eq!(set_modes(&m), vec![ONLINE, LOW_POWER, ONLINE]);
+        assert_eq!(r.state().radio_state(), RadioState::On);
     }
 
     #[test]

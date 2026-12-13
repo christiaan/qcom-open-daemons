@@ -23,8 +23,16 @@ doha_android#193 and #200; plan in doha_android's M9 research notes.
 
 Mapping choices worth knowing:
 
-- Radio: online is `ON`, the low-power modes `OFF`, everything else
-  (offline, resetting, unknown) `UNAVAILABLE`. While the radio isn't on,
+- Radio: online is `ON`; resetting and shutting down (the services are
+  about to leave) `UNAVAILABLE`; every other mode `OFF`, offline and
+  factory test included. A modem that answers DMS is available: Android
+  asks for nothing (not even `getBasebandVersion`) while the state is
+  `UNAVAILABLE` (doha_android#222). `setRadioPower(false)` is satisfied
+  by low power, offline and factory test without a request; a failed
+  Set Operating Mode is judged by `modem::after_set_failure` (no effect:
+  done; `DEVICE_NOT_READY` (52): retry with `modem::retry_delay`;
+  `INVALID_TRANSITION` (60) from persistent/mode-only low power: through
+  low power once). While the radio isn't on,
   the getters report no service and no signal and NAS data is dropped
   (it would be stale); after `RadioStateChanged(On)` the service queries
   NAS again, which also covers NAS indications that overtook DMS's.
@@ -140,7 +148,8 @@ and the binder objects; this crate is its model.
    (the service keeps it next to the state). A refused plan is answered
    at once with its `RadioError`. After a successful PIN request the
    modem sends a Card Status indication, which updates `getIccCardStatus`.
-6. **Requests** that change the modem: `setRadioPower(on)` →
+6. **Requests** that change the modem: `setRadioPower(on)` → Get
+   Operating Mode, and unless `modem::power_satisfied`,
    `dms.set_operating_mode(modem::operating_mode_for_power(on))`, then
    the Event Report (or a Get Operating Mode) moves the state;
    `setSignalStrengthReportingCriteria` → `nas.config_signal_info` with
