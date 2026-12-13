@@ -1,0 +1,1031 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! One slot's radio: the QMI DMS, NAS and UIM clients, the
+//! [`ril_core::RilState`] model fed from them, and the requests of
+//! `IRadioModem`, `IRadioSim`, `IRadioNetwork` and `IRadioConfig` that
+//! reach the modem, answered with `ril_core::aidl` mirror types and
+//! `RadioError` values.
+//!
+//! No binder here: the AIDL glue (`hal`, Android only) converts what these
+//! methods return into the generated types, and implements [`Callbacks`]
+//! for the unsolicited indications. Everything in this module runs on the
+//! host against a mock transport.
+
+use qmi::uim;
+use qmi::{dms, error_code, nas, Message, Sensitive, Transport};
+use ril_core::aidl::{
+    app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
+    SignalStrength,
+};
+use ril_core::pin::{self, Action, PinResult, Which};
+use ril_core::{files, iccio, modem, sim, startup};
+use ril_core::{Config, Event, Notification, RilState};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// How long one QMI request may take.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `RadioError` values this crate answers with that `ril_core::aidl`
+/// doesn't list (AIDL `android.hardware.radio.RadioError`).
+pub mod error {
+    pub use ril_core::aidl::radio_error::*;
+    pub const MODEM_ERR: i32 = 40;
+}
+
+/// The modem's QMI services one slot uses.
+pub struct Clients<T: Transport> {
+    pub dms: dms::Dms<T>,
+    pub nas: nas::Nas<T>,
+    pub uim: uim::Uim<T>,
+}
+
+/// Which client a readable socket belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Svc {
+    Dms,
+    Nas,
+    Uim,
+}
+
+impl Svc {
+    pub const ALL: [Svc; 3] = [Svc::Dms, Svc::Nas, Svc::Uim];
+
+    fn number(self) -> u32 {
+        match self {
+            Svc::Dms => qmi::service::DMS,
+            Svc::Nas => qmi::service::NAS,
+            Svc::Uim => qmi::service::UIM,
+        }
+    }
+}
+
+impl<T: Transport> Clients<T> {
+    pub fn client(&mut self, s: Svc) -> &mut qmi::Client<T> {
+        match s {
+            Svc::Dms => self.dms.client(),
+            Svc::Nas => self.nas.client(),
+            Svc::Uim => self.uim.client(),
+        }
+    }
+}
+
+/// `IRadioConfig`'s view of the slot (`SimSlotStatus`, one port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotStatus {
+    /// `CardStatus.STATE_*`.
+    pub card_state: i32,
+    /// "" until read.
+    pub iccid: Sensitive<String>,
+}
+
+/// The IMEI and its software version, for `getImei`. Never log the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imei {
+    pub imei: Sensitive<String>,
+    /// Two digits, "" if the modem gave none.
+    pub svn: Sensitive<String>,
+}
+
+/// One entry of `setSignalStrengthReportingCriteria`
+/// (`SignalThresholdInfo`), the fields this service uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdInfo {
+    /// `SIGNAL_MEASUREMENT_TYPE_*`.
+    pub measurement: i32,
+    /// `AccessNetwork`.
+    pub ran: i32,
+    pub thresholds: Vec<i32>,
+    pub enabled: bool,
+}
+
+/// `SignalThresholdInfo.SIGNAL_MEASUREMENT_TYPE_*` and `AccessNetwork`
+/// values used by [`thresholds_from`].
+pub mod signal {
+    pub const RSSI: i32 = 1;
+    pub const RSRP: i32 = 3;
+    pub const RSRQ: i32 = 4;
+    pub const GERAN: i32 = 1;
+    pub const EUTRAN: i32 = 3;
+}
+
+/// The NAS Config Signal Info thresholds for Android's criteria: GERAN
+/// RSSI, EUTRAN RSRP and EUTRAN RSRQ (dBm and dB, as QMI takes them);
+/// other measurements have no QMI threshold here and are left out. With
+/// nothing usable (all disabled, say), ril-core's defaults, so that bars
+/// keep updating.
+pub fn thresholds_from(infos: &[ThresholdInfo]) -> nas::SignalThresholds {
+    let mut t = nas::SignalThresholds::default();
+    for i in infos.iter().filter(|i| i.enabled) {
+        match (i.ran, i.measurement) {
+            (signal::GERAN, signal::RSSI) => t
+                .rssi
+                .extend(i.thresholds.iter().map(|&v| v.clamp(-128, 127) as i8)),
+            (signal::EUTRAN, signal::RSRP) => t
+                .rsrp
+                .extend(i.thresholds.iter().map(|&v| v.clamp(-32768, 32767) as i16)),
+            (signal::EUTRAN, signal::RSRQ) => t
+                .rsrq
+                .extend(i.thresholds.iter().map(|&v| v.clamp(-128, 127) as i8)),
+            _ => {}
+        }
+    }
+    for v in [&mut t.rssi, &mut t.rsrq] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    t.rsrp.sort_unstable();
+    t.rsrp.dedup();
+    if t == nas::SignalThresholds::default() {
+        return startup::signal_thresholds();
+    }
+    t
+}
+
+/// The unsolicited calls to Android. Implemented by the binder glue (each
+/// is a oneway indication); called with the [`Radio`] borrowed, so an
+/// implementation must not call back into it.
+pub trait Callbacks {
+    /// `IRadioModemIndication.radioStateChanged`.
+    fn radio_state_changed(&self, state: RadioState);
+    /// `IRadioSimIndication.simStatusChanged` and
+    /// `IRadioConfigIndication.simSlotsStatusChanged` with `slot`.
+    fn sim_status_changed(&self, slot: &SlotStatus);
+    /// `IRadioNetworkIndication.networkStateChanged`.
+    fn network_state_changed(&self);
+    /// `IRadioNetworkIndication.currentSignalStrength`.
+    fn current_signal_strength(&self, s: &SignalStrength);
+}
+
+impl<C: Callbacks + ?Sized> Callbacks for std::sync::Arc<C> {
+    fn radio_state_changed(&self, state: RadioState) {
+        (**self).radio_state_changed(state)
+    }
+    fn sim_status_changed(&self, slot: &SlotStatus) {
+        (**self).sim_status_changed(slot)
+    }
+    fn network_state_changed(&self) {
+        (**self).network_state_changed()
+    }
+    fn current_signal_strength(&self, s: &SignalStrength) {
+        (**self).current_signal_strength(s)
+    }
+}
+
+/// Maps a failed QMI exchange to the `RadioError` to answer.
+pub fn radio_error_of(e: &qmi::Error) -> i32 {
+    match e {
+        qmi::Error::ServiceGone | qmi::Error::Io(_) => error::RADIO_NOT_AVAILABLE,
+        qmi::Error::Qmi(_) => error::MODEM_ERR,
+        qmi::Error::Timeout | qmi::Error::Encode(_) | qmi::Error::Decode(_) => error::INTERNAL_ERR,
+    }
+}
+
+/// A `call` whose failure is only "nothing changed" counts as success.
+fn ok_or_no_effect<V>(r: Result<V, qmi::Error>) -> Result<(), qmi::Error> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(qmi::Error::Qmi(res)) if res.error == error_code::NO_EFFECT => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// One slot. Not thread-safe by itself: the service keeps it behind a
+/// mutex, and every method runs to completion (blocking QMI requests of
+/// at most [`TIMEOUT`] each).
+pub struct Radio<T: Transport, C: Callbacks> {
+    state: RilState,
+    /// The last UIM card status, for planning SIM file and PIN requests.
+    card: Option<uim::CardStatus>,
+    clients: Option<Clients<T>>,
+    baseband: Option<String>,
+    /// The subscription application was ready at the last card status.
+    sub_ready: bool,
+    thresholds: nas::SignalThresholds,
+    cb: C,
+}
+
+impl<T: Transport, C: Callbacks> Radio<T, C> {
+    pub fn new(config: Config, cb: C) -> Self {
+        Radio {
+            state: RilState::new(config),
+            card: None,
+            clients: None,
+            baseband: None,
+            sub_ready: false,
+            thresholds: startup::signal_thresholds(),
+            cb,
+        }
+    }
+
+    /// The model the getters answer from.
+    pub fn state(&self) -> &RilState {
+        &self.state
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn callbacks(&self) -> &C {
+        &self.cb
+    }
+
+    /// Runs `f` on the clients, if attached (the service loop polls their
+    /// sockets).
+    pub fn with_clients<R>(&mut self, f: impl FnOnce(&mut Clients<T>) -> R) -> Option<R> {
+        self.clients.as_mut().map(f)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_attached(&self) -> bool {
+        self.clients.is_some()
+    }
+
+    /// Takes the clients of a modem whose services just appeared, and
+    /// sends the start-up requests (ril-core's `startup`): indications on,
+    /// then the operating mode, card status and SIM service provider name.
+    /// The serving system and signal are asked for when the radio turns
+    /// on. A failing step is logged and the next one tried.
+    pub fn attach(&mut self, clients: Clients<T>) {
+        self.clients = Some(clients);
+        let c = self.clients.as_mut().expect("just set");
+        let warn = |what: &str, r: Result<(), qmi::Error>| {
+            if let Err(e) = r {
+                warn!("{what}: {e}");
+            }
+        };
+        warn(
+            "DMS Set Event Report",
+            c.dms.set_event_report(true, TIMEOUT),
+        );
+        warn(
+            "UIM Register Events",
+            c.uim
+                .register_events(startup::UIM_EVENTS, TIMEOUT)
+                .map(|_| ()),
+        );
+        warn(
+            "NAS Register Indications",
+            c.nas
+                .register_indications(&startup::nas_indications(), TIMEOUT),
+        );
+        warn(
+            "NAS Config Signal Info",
+            c.nas.config_signal_info(&self.thresholds, TIMEOUT),
+        );
+        match c.dms.revision(TIMEOUT) {
+            Ok(r) => {
+                info!("modem firmware {r}");
+                self.baseband = Some(r);
+            }
+            Err(e) => warn!("DMS Get Revision: {e}"),
+        }
+        let mut events = Vec::new();
+        match c.dms.operating_mode(TIMEOUT) {
+            Ok(m) => events.push(Event::OperatingMode(m.mode)),
+            Err(e) => warn!("DMS Get Operating Mode: {e}"),
+        }
+        match c.uim.card_status(TIMEOUT) {
+            Ok(s) => events.push(Event::CardStatus(s)),
+            Err(e) => warn!("UIM Get Card Status: {e}"),
+        }
+        for e in events {
+            self.apply(e);
+        }
+        self.drain();
+    }
+
+    /// The modem's services went away (QRTR `DEL_SERVER`, a modem
+    /// restart): drops the clients; Android sees the radio unavailable.
+    pub fn detach(&mut self) {
+        self.clients = None;
+        self.apply(Event::ModemGone);
+    }
+
+    /// Whether a client saw its service leave; the service loop then
+    /// calls [`Radio::detach`] and reconnects.
+    pub fn is_gone(&mut self) -> bool {
+        match self.clients.as_mut() {
+            None => false,
+            Some(c) => Svc::ALL.iter().any(|&s| c.client(s).is_gone()),
+        }
+    }
+
+    /// Reads what arrived on `svc`'s socket without waiting, and applies
+    /// the indications queued on every client.
+    pub fn process(&mut self, svc: Svc) {
+        if let Some(c) = self.clients.as_mut() {
+            // A response for nobody (late, after a timeout) is dropped by
+            // the client; ServiceGone is seen through is_gone().
+            let _ = c.client(svc).process(Some(Duration::ZERO));
+        }
+        self.drain();
+    }
+
+    /// Applies every indication the clients have queued (during a
+    /// request's wait or [`Radio::process`]).
+    fn drain(&mut self) {
+        loop {
+            let mut msgs: Vec<(Svc, Message)> = Vec::new();
+            if let Some(c) = self.clients.as_mut() {
+                for s in Svc::ALL {
+                    while let Ok(Some(m)) = c.client(s).next_indication(Some(Duration::ZERO)) {
+                        msgs.push((s, m));
+                    }
+                }
+            }
+            if msgs.is_empty() {
+                return;
+            }
+            for (s, m) in msgs {
+                match Event::from_indication(s.number(), &m) {
+                    Ok(Some(e)) => self.apply(e),
+                    Ok(None) => {}
+                    Err(e) => warn!("{s:?} indication {:#06x}: {e}", m.msg_id()),
+                }
+            }
+        }
+    }
+
+    /// The subscription (GW) application is ready.
+    fn subscription_ready(&self) -> bool {
+        let Some(cs) = self.state.card_status() else {
+            return false;
+        };
+        usize::try_from(cs.gsm_umts_subscription_app_index)
+            .ok()
+            .and_then(|i| cs.applications.get(i))
+            .is_some_and(|a| a.app_state == app::STATE_READY)
+    }
+
+    /// Applies `first` and what follows from it: notifications to Android,
+    /// NAS queries after the radio turns on, the SIM's provider name once
+    /// the subscription is ready, the EF ICCID read and Get PLMN Name.
+    fn apply(&mut self, first: Event) {
+        let mut queue = VecDeque::from([first]);
+        while let Some(ev) = queue.pop_front() {
+            match &ev {
+                Event::CardStatus(cs) => self.card = Some(cs.clone()),
+                Event::ModemGone => self.card = None,
+                _ => {}
+            }
+            for n in self.state.apply(ev) {
+                self.dispatch(&n);
+                match n {
+                    Notification::RadioStateChanged(RadioState::On) => {
+                        queue.extend(self.query_nas());
+                    }
+                    Notification::SimStatusChanged => {
+                        let ready = self.subscription_ready();
+                        if ready && !self.sub_ready {
+                            queue.extend(self.query_operator_name());
+                        }
+                        self.sub_ready = ready;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = self.state.take_iccid_request() {
+                let iccid = self.read_iccid();
+                queue.push_back(Event::Iccid(t, iccid));
+            }
+            if let Some(r) = self.state.take_plmn_name_request() {
+                let names = self.clients.as_mut().and_then(|c| {
+                    c.nas
+                        .plmn_name(r.mcc, r.mnc, r.mnc_three_digits, TIMEOUT)
+                        .map_err(|e| warn!("NAS Get PLMN Name: {e}"))
+                        .ok()
+                        .flatten()
+                });
+                queue.push_back(Event::PlmnName(r.numeric, names));
+            }
+        }
+    }
+
+    fn dispatch(&self, n: &Notification) {
+        match n {
+            Notification::RadioStateChanged(s) => {
+                info!("radio state {s:?}");
+                self.cb.radio_state_changed(*s);
+            }
+            Notification::SimStatusChanged => {
+                if let Some(cs) = self.state.card_status() {
+                    info!(
+                        "card state {}, {} application(s)",
+                        cs.card_state,
+                        cs.applications.len()
+                    );
+                }
+                self.cb.sim_status_changed(&self.slot_status_or_absent());
+            }
+            Notification::NetworkStateChanged => {
+                let v = self.state.voice_registration();
+                let d = self.state.data_registration();
+                info!(
+                    "registration voice {:?}/{:?}, data {:?}/{:?}",
+                    v.reg_state, v.rat, d.reg_state, d.rat
+                );
+                self.cb.network_state_changed();
+            }
+            Notification::CurrentSignalStrength(s) => self.cb.current_signal_strength(s),
+        }
+    }
+
+    fn query_nas(&mut self) -> Vec<Event> {
+        let Some(c) = self.clients.as_mut() else {
+            return Vec::new();
+        };
+        let mut v = Vec::new();
+        match c.nas.serving_system(TIMEOUT) {
+            Ok(s) => v.push(Event::ServingSystem(s)),
+            Err(e) => warn!("NAS Get Serving System: {e}"),
+        }
+        match c.nas.signal_info(TIMEOUT) {
+            Ok(s) => v.push(Event::SignalInfo(s)),
+            Err(e) => warn!("NAS Get Signal Info: {e}"),
+        }
+        v
+    }
+
+    fn query_operator_name(&mut self) -> Option<Event> {
+        let c = self.clients.as_mut()?;
+        match c.nas.operator_name(TIMEOUT) {
+            Ok(n) => Some(Event::OperatorName(n)),
+            Err(e) => {
+                warn!("NAS Get Operator Name: {e}");
+                None
+            }
+        }
+    }
+
+    fn read_iccid(&mut self) -> Option<Sensitive<String>> {
+        let slot = self.state.config().slot;
+        let session = sim::card_session(slot)?;
+        let c = self.clients.as_mut()?;
+        match c
+            .uim
+            .read_transparent(&session, &files::ef_iccid(), 0, 10, TIMEOUT)
+        {
+            Ok(r) => match r.into_data() {
+                Ok(d) => sim::iccid_from_ef(d.expose()),
+                Err(e) => {
+                    warn!("EF ICCID read: {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                warn!("EF ICCID read: {e}");
+                None
+            }
+        }
+    }
+
+    fn clients(&mut self) -> Result<&mut Clients<T>, i32> {
+        self.clients.as_mut().ok_or(error::RADIO_NOT_AVAILABLE)
+    }
+
+    // ----- IRadioModem -----
+
+    /// `getBasebandVersion`: the modem firmware revision.
+    pub fn baseband_version(&mut self) -> Result<String, i32> {
+        if let Some(b) = &self.baseband {
+            return Ok(b.clone());
+        }
+        let r = self.clients()?.dms.revision(TIMEOUT);
+        self.drain();
+        let r = r.map_err(|e| radio_error_of(&e))?;
+        self.baseband = Some(r.clone());
+        Ok(r)
+    }
+
+    /// `getImei`.
+    pub fn imei(&mut self) -> Result<Imei, i32> {
+        let r = self.clients()?.dms.ids(TIMEOUT);
+        self.drain();
+        let ids = r.map_err(|e| radio_error_of(&e))?;
+        let imei = ids.imei.ok_or(error::MODEM_ERR)?;
+        Ok(Imei {
+            imei,
+            svn: ids.imei_sv.unwrap_or_default(),
+        })
+    }
+
+    /// `setRadioPower`: DMS Set Operating Mode, then the mode read back
+    /// (the Event Report indication would say the same).
+    pub fn set_radio_power(&mut self, on: bool) -> i32 {
+        let mode = modem::operating_mode_for_power(on);
+        let c = match self.clients() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let r = ok_or_no_effect(c.dms.set_operating_mode(mode, TIMEOUT));
+        let now = c.dms.operating_mode(TIMEOUT);
+        if let Ok(m) = now {
+            self.apply(Event::OperatingMode(m.mode));
+        }
+        self.drain();
+        match r {
+            Ok(()) => error::NONE,
+            Err(e) => {
+                warn!("DMS Set Operating Mode {mode}: {e}");
+                radio_error_of(&e)
+            }
+        }
+    }
+
+    // ----- IRadioSim -----
+
+    /// `getIccCardStatus`.
+    pub fn card_status(&self) -> Result<CardStatus, i32> {
+        self.state
+            .card_status()
+            .cloned()
+            .ok_or(error::RADIO_NOT_AVAILABLE)
+    }
+
+    fn qmi_card(&self) -> Result<&uim::CardStatus, i32> {
+        self.card.as_ref().ok_or(error::RADIO_NOT_AVAILABLE)
+    }
+
+    /// Sends a planned file request and returns the raw response.
+    fn file_request(&mut self, req: &iccio::FileRequest) -> Result<Message, i32> {
+        let (id, payload) = req.payload().map_err(|_| error::INVALID_ARGUMENTS)?;
+        let r = self.clients()?.uim.client().request(id, &payload, TIMEOUT);
+        self.drain();
+        r.map_err(|e| radio_error_of(&e))
+    }
+
+    /// `iccIoForApp` (reads only; see ril-core's `iccio`).
+    pub fn icc_io(&mut self, io: &IccIo) -> (i32, IccIoResult) {
+        let slot = self.state.config().slot;
+        let plan = self.qmi_card().and_then(|card| iccio::plan(io, card, slot));
+        let req = match plan {
+            Ok(r) => r,
+            Err(e) => return (e, IccIoResult::default()),
+        };
+        match self.file_request(&req) {
+            Ok(m) => iccio::result(req.op, &m),
+            Err(e) => (e, IccIoResult::default()),
+        }
+    }
+
+    /// `getImsiForApp`.
+    pub fn imsi(&mut self, aid: &str) -> Result<Sensitive<String>, i32> {
+        let slot = self.state.config().slot;
+        let req = iccio::imsi_request(self.qmi_card()?, slot, aid)?;
+        let m = self.file_request(&req)?;
+        iccio::imsi_result(&m)
+    }
+
+    /// The PIN requests: `supplyIccPin[2]ForApp`, `supplyIccPuk[2]ForApp`,
+    /// `changeIccPin[2]ForApp`.
+    pub fn pin(&mut self, aid: &str, which: Which, action: Action<'_>) -> PinResult {
+        let fail = |error| PinResult {
+            error,
+            remaining_retries: -1,
+        };
+        let slot = self.state.config().slot;
+        let req = match self
+            .qmi_card()
+            .and_then(|card| pin::plan(card, slot, aid, which, action))
+        {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        let mut payload = match req.payload() {
+            Ok(p) => p.into_inner(),
+            Err(_) => return fail(error::INVALID_ARGUMENTS),
+        };
+        let r = match self.clients() {
+            Ok(c) => c.uim.client().request(req.msg_id(), &payload, TIMEOUT),
+            Err(e) => {
+                qmi::wipe(&mut payload);
+                return fail(e);
+            }
+        };
+        qmi::wipe(&mut payload);
+        self.drain();
+        match r {
+            Ok(m) => pin::result(&req, &m),
+            Err(e) => fail(radio_error_of(&e)),
+        }
+    }
+
+    /// `getFacilityLockForApp`: only "SC" (the SIM PIN lock), answered
+    /// from the card status: 1 when the application's PIN1 (or the
+    /// universal PIN replacing it) is enabled, 0 when disabled. Other
+    /// facilities (call barring, FDN) aren't supported yet.
+    pub fn facility_lock(&self, facility: &str, aid: &str) -> Result<i32, i32> {
+        if !facility.eq_ignore_ascii_case("SC") {
+            return Err(error::REQUEST_NOT_SUPPORTED);
+        }
+        let cs = self.card_status()?;
+        if cs.card_state != card::STATE_PRESENT {
+            return Err(error::INVALID_SIM_STATE);
+        }
+        let app = if aid.is_empty() {
+            usize::try_from(cs.gsm_umts_subscription_app_index)
+                .ok()
+                .and_then(|i| cs.applications.get(i))
+        } else {
+            cs.applications
+                .iter()
+                .find(|a| a.aid.eq_ignore_ascii_case(aid))
+        }
+        .ok_or(error::INVALID_ARGUMENTS)?;
+        let pin = if app.pin1_replaced {
+            cs.universal_pin_state
+        } else {
+            app.pin1
+        };
+        match pin {
+            PinState::Unknown => Err(error::INVALID_SIM_STATE),
+            PinState::Disabled => Ok(0),
+            _ => Ok(1),
+        }
+    }
+
+    // ----- IRadioConfig -----
+
+    fn slot_status_or_absent(&self) -> SlotStatus {
+        self.slot_status().unwrap_or(SlotStatus {
+            card_state: card::STATE_ABSENT,
+            iccid: Sensitive::new(String::new()),
+        })
+    }
+
+    /// `getSimSlotsStatus` for this slot; `RADIO_NOT_AVAILABLE` until UIM
+    /// has answered.
+    pub fn slot_status(&self) -> Result<SlotStatus, i32> {
+        let cs = self.state.card_status().ok_or(error::RADIO_NOT_AVAILABLE)?;
+        Ok(SlotStatus {
+            card_state: cs.card_state,
+            iccid: Sensitive::new(
+                cs.iccid
+                    .as_ref()
+                    .map(|i| i.expose().clone())
+                    .unwrap_or_default(),
+            ),
+        })
+    }
+
+    // ----- IRadioNetwork -----
+
+    /// `getVoiceRadioTechnology`: the voice registration's RAT, else the
+    /// data registration's.
+    pub fn voice_radio_technology(&self) -> RadioTechnology {
+        let v = self.state.voice_registration();
+        if v.reg_state.is_registered() {
+            return v.rat;
+        }
+        let d = self.state.data_registration();
+        if d.reg_state.is_registered() {
+            return d.rat;
+        }
+        RadioTechnology::Unknown
+    }
+
+    /// `setSignalStrengthReportingCriteria`: NAS Config Signal Info with
+    /// [`thresholds_from`]. Kept and sent again after a modem restart.
+    pub fn set_signal_criteria(&mut self, infos: &[ThresholdInfo]) -> i32 {
+        self.thresholds = thresholds_from(infos);
+        let th = self.thresholds.clone();
+        let c = match self.clients() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let r = c.nas.config_signal_info(&th, TIMEOUT);
+        self.drain();
+        match r {
+            Ok(()) => error::NONE,
+            Err(e) => {
+                warn!("NAS Config Signal Info: {e}");
+                radio_error_of(&e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+    use ril_core::aidl::RegState;
+
+    #[test]
+    fn no_sim_radio_on_start_up() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        assert!(r.is_attached());
+        assert_eq!(r.state().radio_state(), RadioState::On);
+        assert_eq!(r.card_status().unwrap().card_state, card::STATE_ABSENT);
+        assert_eq!(r.baseband_version().unwrap(), "MPSS.TEST.1");
+        let log = r.callbacks().log();
+        assert!(log.contains(&Cb::Radio(RadioState::On)));
+        assert!(log.contains(&Cb::Sim(card::STATE_ABSENT)));
+        // The radio came on, so NAS was asked for the serving system.
+        assert!(m.nas.sent_ids().contains(&nas::msg::SERVING_SYSTEM));
+        assert!(m.nas.sent_ids().contains(&nas::msg::GET_SIGNAL_INFO));
+        // Start-up registered for indications on all three services.
+        assert!(m.dms.sent_ids().contains(&dms::msg::EVENT_REPORT));
+        assert!(m.uim.sent_ids().contains(&uim::msg::REGISTER_EVENTS));
+        assert!(m.nas.sent_ids().contains(&nas::msg::REGISTER_INDICATIONS));
+        assert!(m.nas.sent_ids().contains(&nas::msg::CONFIG_SIGNAL_INFO));
+        // No SIM: no ICCID read, no operator name.
+        assert!(!m.uim.sent_ids().contains(&uim::msg::READ_TRANSPARENT));
+        assert!(!m.nas.sent_ids().contains(&nas::msg::GET_OPERATOR_NAME));
+        assert_eq!(r.slot_status().unwrap().card_state, card::STATE_ABSENT);
+        assert_eq!(r.facility_lock("SC", ""), Err(error::INVALID_SIM_STATE));
+    }
+
+    #[test]
+    fn radio_off_queries_no_nas() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim
+            .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+        let r = m.radio();
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        assert!(!m.nas.sent_ids().contains(&nas::msg::SERVING_SYSTEM));
+    }
+
+    #[test]
+    fn ready_sim_reads_iccid_and_spn() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 0]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        // EF ICCID 8931 4400 0000 0000 0001 (test digits, nibbles swapped).
+        let mut f = vec![0x10, 2, 0, 0x90, 0x00, 0x11, 12, 0, 10, 0];
+        f.extend_from_slice(&[0x98, 0x13, 0x44, 0, 0, 0, 0, 0, 0, 0x10]);
+        m.uim.reply(uim::msg::READ_TRANSPARENT, ok(&f));
+        m.nas.reply(nas::msg::SERVING_SYSTEM, ok(&lte_home_tlvs()));
+        let r = m.radio();
+        assert!(m.uim.sent_ids().contains(&uim::msg::READ_TRANSPARENT));
+        // The subscription is ready: the modem's SPN was asked for.
+        assert!(m.nas.sent_ids().contains(&nas::msg::GET_OPERATOR_NAME));
+        let cs = r.card_status().unwrap();
+        assert_eq!(cs.card_state, card::STATE_PRESENT);
+        assert_eq!(cs.iccid.as_ref().unwrap().expose(), "89314400000000000001");
+        assert_eq!(
+            r.slot_status().unwrap().iccid.expose(),
+            "89314400000000000001"
+        );
+        // Neither the ICCID nor anything else sensitive in Debug output.
+        assert!(!format!("{:?}", r.slot_status()).contains("8931"));
+        assert_eq!(r.facility_lock("SC", ""), Ok(0));
+        assert_eq!(r.facility_lock("FD", ""), Err(error::REQUEST_NOT_SUPPORTED));
+        assert_eq!(r.state().voice_registration().reg_state, RegState::RegHome);
+        assert_eq!(r.voice_radio_technology(), RadioTechnology::Lte);
+        let op = r.state().operator().unwrap();
+        assert_eq!(op.operator_numeric, "20404");
+        assert_eq!(op.alpha_long, "TestNet");
+        let log = r.callbacks().log();
+        assert!(log.contains(&Cb::Network));
+    }
+
+    #[test]
+    fn indications_update_state_and_notify() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        r.callbacks().clear();
+        // Radio goes to low power: DMS Event Report, operating mode 1.
+        m.dms.indicate(dms::msg::EVENT_REPORT, &[0x14, 1, 0, 1]);
+        r.process(Svc::Dms);
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        // Radio off: no service either.
+        assert_eq!(
+            r.callbacks().log(),
+            vec![Cb::Radio(RadioState::Off), Cb::Network]
+        );
+        // A card is inserted.
+        r.callbacks().clear();
+        m.uim
+            .indicate(uim::msg::CARD_STATUS, &card_status_tlv(Some(USIM_PIN)));
+        r.process(Svc::Uim);
+        assert_eq!(r.card_status().unwrap().card_state, card::STATE_PRESENT);
+        assert!(r.callbacks().log().contains(&Cb::Sim(card::STATE_PRESENT)));
+        // PIN enabled: the lock reads as on.
+        assert_eq!(r.facility_lock("SC", ""), Ok(1));
+        // PIN state isn't ready: no operator name asked yet.
+        assert!(!m.nas.sent_ids().contains(&nas::msg::GET_OPERATOR_NAME));
+    }
+
+    #[test]
+    fn modem_gone_and_back() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        m.nas.gone();
+        r.process(Svc::Nas);
+        assert!(r.is_gone());
+        r.callbacks().clear();
+        r.detach();
+        assert!(!r.is_attached());
+        assert_eq!(r.state().radio_state(), RadioState::Unavailable);
+        assert_eq!(r.card_status(), Err(error::RADIO_NOT_AVAILABLE));
+        assert!(r
+            .callbacks()
+            .log()
+            .contains(&Cb::Radio(RadioState::Unavailable)));
+        // Requests while detached.
+        assert_eq!(r.set_radio_power(true), error::RADIO_NOT_AVAILABLE);
+        assert_eq!(r.imei().unwrap_err(), error::RADIO_NOT_AVAILABLE);
+        // The cached firmware version still answers.
+        assert_eq!(r.baseband_version().unwrap(), "MPSS.TEST.1");
+        // Back.
+        let m2 = Modem::new();
+        m2.no_sim_online();
+        r.attach(m2.clients());
+        assert_eq!(r.state().radio_state(), RadioState::On);
+    }
+
+    #[test]
+    fn set_radio_power() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        m.dms.reply(dms::msg::SET_OPERATING_MODE, ok(&[]));
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        assert_eq!(r.set_radio_power(false), error::NONE);
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        let (_, p) = m.dms.last(dms::msg::SET_OPERATING_MODE);
+        assert_eq!(p, vec![0x01, 1, 0, dms::operating_mode::LOW_POWER]);
+        // Already in that mode: "no effect" is success.
+        m.dms.reply(
+            dms::msg::SET_OPERATING_MODE,
+            fail(error_code::NO_EFFECT, &[]),
+        );
+        assert_eq!(r.set_radio_power(false), error::NONE);
+        m.dms.reply(
+            dms::msg::SET_OPERATING_MODE,
+            fail(error_code::INTERNAL, &[]),
+        );
+        assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
+    }
+
+    #[test]
+    fn imei_is_sensitive() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        // A made-up 15-digit value, and SVN.
+        let mut t = vec![0x11, 15, 0];
+        t.extend_from_slice(b"001010123456789");
+        t.extend_from_slice(&[0x13, 2, 0, b'0', b'1']);
+        m.dms.reply(dms::msg::GET_IDS, ok(&t));
+        let i = r.imei().unwrap();
+        assert_eq!(i.imei.expose(), "001010123456789");
+        assert_eq!(i.svn.expose(), "01");
+        assert!(!format!("{i:?}").contains("0123456789"));
+        // No IMEI TLV: an error, not an empty IMEI.
+        m.dms.reply(dms::msg::GET_IDS, ok(&[]));
+        assert_eq!(r.imei().unwrap_err(), error::MODEM_ERR);
+    }
+
+    #[test]
+    fn sim_requests_without_card() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        let io = IccIo {
+            command: 0xB0,
+            file_id: 0x2FE2,
+            path: "3F00".into(),
+            p3: 10,
+            ..Default::default()
+        };
+        // The card session exists even without a card; the modem answers
+        // the read with a failure.
+        m.uim
+            .reply(uim::msg::READ_TRANSPARENT, fail(error_code::INTERNAL, &[]));
+        let (e, _) = r.icc_io(&io);
+        assert_ne!(e, error::NONE);
+        assert!(r.imsi("").is_err());
+        let p = r.pin("", Which::Pin1, Action::Supply("1234"));
+        assert_ne!(p.error, error::NONE);
+    }
+
+    #[test]
+    fn icc_io_and_imsi_with_card() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        m.uim.reply(
+            uim::msg::READ_TRANSPARENT,
+            fail(error_code::SIM_FILE_NOT_FOUND, &[]),
+        );
+        let mut r = m.radio();
+        // EF AD read through iccIoForApp, READ BINARY 4 bytes.
+        let mut f = vec![0x10, 2, 0, 0x90, 0x00, 0x11, 6, 0, 4, 0];
+        f.extend_from_slice(&[0x00, 0x00, 0x00, 0x02]);
+        m.uim.reply(uim::msg::READ_TRANSPARENT, ok(&f));
+        let io = IccIo {
+            command: 0xB0,
+            file_id: 0x6FAD,
+            path: "3F007FFF".into(),
+            p3: 4,
+            aid: hex(USIM_AID),
+            ..Default::default()
+        };
+        let (e, res) = r.icc_io(&io);
+        assert_eq!(e, error::NONE);
+        assert_eq!((res.sw1, res.sw2), (0x90, 0x00));
+        assert_eq!(res.sim_response.expose(), "00000002");
+        // IMSI 204 04 123456789 (made up), EF IMSI coding.
+        let mut f = vec![0x10, 2, 0, 0x90, 0x00, 0x11, 11, 0, 9, 0];
+        f.extend_from_slice(&[0x08, 0x29, 0x40, 0x40, 0x21, 0x43, 0x65, 0x87, 0x09]);
+        m.uim.reply(uim::msg::READ_TRANSPARENT, ok(&f));
+        let imsi = r.imsi(&hex(USIM_AID)).unwrap();
+        assert_eq!(imsi.expose(), "204041234567890");
+    }
+
+    #[test]
+    fn pin_request_maps() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_PIN))),
+        );
+        let mut r = m.radio();
+        // Wrong PIN, 2 attempts left (TLV 0x10: verify left, unblock left).
+        m.uim.reply(
+            uim::msg::VERIFY_PIN,
+            fail(error_code::INCORRECT_PIN, &[0x10, 2, 0, 2, 10]),
+        );
+        let p = r.pin(&hex(USIM_AID), Which::Pin1, Action::Supply("0000"));
+        assert_eq!(p.error, error::PASSWORD_INCORRECT);
+        assert_eq!(p.remaining_retries, 2);
+        // Bad format: refused without a request.
+        let n = m.uim.sent_ids().len();
+        let p = r.pin(&hex(USIM_AID), Which::Pin1, Action::Supply("12"));
+        assert_eq!(p.error, error::INVALID_ARGUMENTS);
+        assert_eq!(m.uim.sent_ids().len(), n);
+    }
+
+    #[test]
+    fn signal_criteria() {
+        let infos = [
+            ThresholdInfo {
+                measurement: signal::RSRP,
+                ran: signal::EUTRAN,
+                thresholds: vec![-98, -128, -118, -108, -108],
+                enabled: true,
+            },
+            ThresholdInfo {
+                measurement: signal::RSSI,
+                ran: signal::GERAN,
+                thresholds: vec![-200, -103],
+                enabled: true,
+            },
+            ThresholdInfo {
+                measurement: signal::RSRQ,
+                ran: signal::EUTRAN,
+                thresholds: vec![-10],
+                enabled: false,
+            },
+            ThresholdInfo {
+                measurement: 2,
+                ran: 2,
+                thresholds: vec![-100],
+                enabled: true,
+            },
+        ];
+        let t = thresholds_from(&infos);
+        assert_eq!(t.rsrp, vec![-128, -118, -108, -98]);
+        assert_eq!(t.rssi, vec![-128, -103]);
+        assert!(t.rsrq.is_empty());
+        assert_eq!(thresholds_from(&[]), startup::signal_thresholds());
+
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        assert_eq!(r.set_signal_criteria(&infos), error::NONE);
+        let (_, p) = m.nas.last(nas::msg::CONFIG_SIGNAL_INFO);
+        assert_eq!(p, t.encode().unwrap());
+    }
+
+    #[test]
+    fn errors_map() {
+        assert_eq!(
+            radio_error_of(&qmi::Error::ServiceGone),
+            error::RADIO_NOT_AVAILABLE
+        );
+        assert_eq!(radio_error_of(&qmi::Error::Timeout), error::INTERNAL_ERR);
+        assert_eq!(
+            radio_error_of(&qmi::Error::Qmi(qmi::ResponseResult::failure(3))),
+            error::MODEM_ERR
+        );
+    }
+}

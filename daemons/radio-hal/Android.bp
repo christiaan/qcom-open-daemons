@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room radio AIDL HAL (android.hardware.radio.* V5, slot 1) over
+// QMI DMS/NAS/UIM on QRTR. Nothing is installed unless a product lists
+// "radio-hal-open" in PRODUCT_PACKAGES; then the binary brings its init
+// service and its VINTF manifest fragment. See README.md.
+
+rust_defaults {
+    name: "radio_hal_open_defaults",
+    crate_name: "radio_hal_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "liblibc",
+        "libqmi_rust",
+        "libqrtr_rust",
+        "libril_core_rust",
+    ],
+}
+
+rust_binary {
+    name: "radio-hal-open",
+    defaults: ["radio_hal_open_defaults"],
+    vendor: true,
+    relative_install_path: "hw",
+    rustlibs: [
+        "libbinder_rs",
+        "android.hardware.radio-V5-rust",
+        "android.hardware.radio.config-V5-rust",
+        "android.hardware.radio.data-V5-rust",
+        "android.hardware.radio.messaging-V5-rust",
+        "android.hardware.radio.modem-V5-rust",
+        "android.hardware.radio.network-V5-rust",
+        "android.hardware.radio.sim-V5-rust",
+        "android.hardware.radio.voice-V5-rust",
+    ],
+    shared_libs: ["liblog"],
+    init_rc: ["radio-hal-open.rc"],
+    vintf_fragments: ["radio-hal-open.xml"],
+}
+
+// The host tests cover src/radio.rs (the slot against a mock modem); the
+// binder glue (src/hal, Android only) isn't compiled for the host.
+rust_test_host {
+    name: "radio-hal-open_test",
+    defaults: ["radio_hal_open_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}

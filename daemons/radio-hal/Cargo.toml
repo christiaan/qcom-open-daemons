@@ -1,0 +1,17 @@
+[package]
+name = "radio-hal-open"
+version = "0.1.0"
+description = "Clean-room radio AIDL HAL over QMI (DMS, NAS, UIM) on QRTR."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "radio-hal-open"
+path = "src/main.rs"
+
+[dependencies]
+qmi = { path = "../../crates/qmi" }
+qrtr = { path = "../../crates/qrtr" }
+ril-core = { path = "../../crates/ril-core" }
+libc = "0.2"

@@ -1,0 +1,7 @@
+# Clean-room radio HAL: android.hardware.radio.* V5 for slot 1 over QMI on
+# QRTR. Needs no capabilities: QRTR sockets are open to any user (SELinux
+# class qipcrtr_socket), and there is no data path yet.
+service vendor.radio-hal-open /vendor/bin/hw/radio-hal-open
+    class hal
+    user radio
+    group radio

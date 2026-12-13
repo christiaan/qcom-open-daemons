@@ -16,6 +16,8 @@ clean-room radio HAL and GNSS HAL, doha_android#191), and `crates/ril-core`,
 the radio HAL's state: QMI mapped to Android's radio AIDL types
 (doha_android#193), with SIM file reads, PIN requests and operator names
 (doha_android#200; how the AIDL service will use it is in its README), and
+`daemons/radio-hal`, the clean-room radio AIDL HAL built on ril-core
+(SIM and signal; data, SMS and voice are stubs; doha_android#222), and
 `crates/gnss-core`, the GNSS HAL's state: QMI LOC sessions and reports
 mapped to Android's GNSS AIDL types (doha_android#196; same kind of
 README). Run on a phone:
@@ -56,7 +58,8 @@ crates/ril-core/  radio HAL state: QMI DMS, UIM and NAS mapped to Android's
 crates/gnss-core/ GNSS HAL state: QMI LOC sessions, fixes, satellites and
                   NMEA mapped to Android's android.hardware.gnss types
 crates/qseecom/   QSEECom client: load TrustZone apps, send them commands
-daemons/<name>/   one directory per replacement daemon
+daemons/<name>/   one directory per replacement daemon or open HAL service
+                  (daemons/radio-hal: android.hardware.radio.* V5 over ril-core)
 libs/<name>/      one directory per replacement vendor shared library
                   (C ABI, same file name and soname as the blob)
 tools/<name>/     test tools, probes and proofs of concept (e.g. tools/camraw),

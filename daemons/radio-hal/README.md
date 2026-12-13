@@ -1,0 +1,115 @@
+# radio-hal-open
+
+A clean-room radio HAL for Android 17: the `android.hardware.radio.*`
+AIDL interfaces (version 5) for one SIM slot, over the modem's QMI DMS,
+NAS and UIM services on QRTR. M9a of doha_android's RIL plan (SIM and
+signal; doha_android#222). Built on `crates/ril-core` (the model) and
+`crates/qmi` (the clients). Written from AOSP's AIDL files, libqmi's QMI
+definitions and the specifications ril-core cites; no RIL code was used.
+
+## What it serves
+
+| Service (VINTF instance) | State |
+|---|---|
+| `IRadioConfig/default` | `getSimSlotsStatus` (card state, ICCID), `getPhoneCapability` (1 modem, 1 data, 1 voice), `getNumOfLiveModems` 1, `getHalDeviceCapabilities` (full set); `simSlotsStatusChanged` |
+| `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
+| `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `areUiccApplicationsEnabled`; `simStatusChanged` |
+| `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`; `networkStateChanged`, `currentSignalStrength` |
+| `IRadioData/slot1` | stub: **`setupDataCall` always fails** (`REQUEST_NOT_SUPPORTED`), `getDataCallList` is empty. Mobile data is off by construction until M9d. |
+| `IRadioMessaging/slot1` | stub (SMS is M9b) |
+| `IRadioVoice/slot1` | stub; `getCurrentCalls` is empty (Android polls it). No emergency calls. |
+
+`IRadioIms` and `ISap` are optional for Android's `RIL.java` and not
+declared.
+
+Every other method answers through its response callback at once:
+`REQUEST_NOT_SUPPORTED`, or `NONE` with default values for settings that
+need nothing from the modem (`setIndicationFilter`, `setCellInfoListRate`,
+`setLocationUpdates`, `enableModem`, `sendDeviceState`, ...) and for
+empty lists (cell info, hardware config). Nothing is left unanswered, so
+no request of Android's waits for a timeout.
+
+## Layout
+
+- `src/radio.rs`: the slot. Owns the QMI clients and ril-core's
+  `RilState`; runs the start-up sequence of ril-core's README, applies
+  indications and their follow-ups (NAS queries after the radio turns
+  on, SPN once the subscription is ready, EF ICCID, Get PLMN Name) and
+  answers the requests with ril-core's mirror types and `RadioError`
+  values. Unsolicited changes go to the `Callbacks` trait. Host-tested
+  against a mock modem (`src/testutil.rs`).
+- `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS
+  and UIM on QRTR, attaches, polls the three sockets and applies what
+  arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the
+  radio `UNAVAILABLE`) and waits again. Binder threads run requests on
+  the slot under the same mutex (blocking QMI requests, 5 s timeout
+  each) and answer after releasing it.
+- `src/hal/` (Android only): binder glue. `generated.rs` implements every
+  method of the seven interfaces; it is written by `gen/gen_hal.py` from
+  AOSP's frozen AIDL dumps (`hardware/interfaces/radio/aidl/aidl_api/*/5`)
+  and checked in. To change which methods are hand-written or answer
+  `NONE`, edit the tables in the script and run
+
+  ```
+  python3 gen/gen_hal.py <aosp>/hardware/interfaces/radio/aidl/aidl_api > src/hal/generated.rs
+  ```
+
+  `handwritten.rs` holds the delegated `h_*` methods, `convert.rs` the
+  mirror-to-binder conversions, `mod.rs` the services and `main`.
+
+Privacy: IMEI, IMSI, ICCID and SIM file contents only travel as
+`qmi::Sensitive` (its `Debug` hides them) until they are put into the
+binder parcel; nothing logs them. The log (tag `radio-hal-open`) has the
+firmware revision, radio state, card state and app count, and
+registration state and RAT.
+
+## Tests
+
+```
+cargo test --offline -p radio-hal-open
+```
+
+covers `radio.rs`: start-up with and without a SIM, radio off, ICCID and
+SPN reads, DMS/UIM indications, modem restart, `setRadioPower` (including
+QMI "no effect"), IMEI hiding, file reads and IMSI, PIN results and
+format checks, signal criteria mapping, error mapping.
+
+The binder glue has no host test. `gen/typecheck-android.sh` type-checks
+the whole crate for `aarch64-linux-android` (vendor) without Soong: it
+generates the radio AIDL Rust backends with the tree's `aidl` and compiles
+against the vendor `libbinder_rs` and Rust sysroot a previous build left
+in `out/` (`AOSP=~/android/doha-24.0 gen/typecheck-android.sh`; writes
+only to `/tmp`). It passes with no warnings on the LineageOS 24 tree;
+the service hasn't been built by Soong or run yet.
+
+## Product integration (doha mainline, `amogus_doha_mainline`)
+
+1. Make this repository visible to Soong (e.g. `vendor/open/qcom-daemons`)
+   and add `radio-hal-open` to `PRODUCT_PACKAGES`. The binary installs as
+   `/vendor/bin/hw/radio-hal-open` with `/vendor/etc/init/radio-hal-open.rc`
+   (`class hal`, user `radio`) and its VINTF fragment
+   `radio-hal-open.xml` (radio config/modem/sim/network/data/messaging/
+   voice, V5; config as `default`, the rest as `slot1`).
+2. Telephony features: `android.hardware.telephony`,
+   `.radio.access`, `.subscription`, `.gsm`, and, since the data,
+   messaging and voice services are declared, `.data`, `.messaging` and
+   `.calling` (`RIL.java` only logs a mismatch; leaving `.calling` out
+   hides the dialer).
+3. Drop AOSP `rild` from the product if it is there: it has no vendor RIL
+   to load and must not be confused with this service.
+4. SELinux (permissive for now): a domain for the binary, e.g.
+   `hal_radio_open` with `hal_server_domain(hal_radio_open, hal_radio)`
+   (AOSP's `hal_radio` rules let it add the `android.hardware.radio.*`
+   services, labelled `hal_radio_service`), `init_daemon_domain` with a
+   `vendor_file_type` exec label for `/vendor/bin/hw/radio-hal-open`, and
+   `create_socket_perms_no_ioctl` on its own `qipcrtr_socket`.
+5. Nothing else from the product: no properties, no config file. Logcat:
+   `logcat -s radio-hal-open`.
+
+## Open points
+
+- Nothing here has run against doha's modem yet (see ril-core's README
+  for the QMI assumptions still unchecked).
+- `iccIoForApp` writes, facility locks other than "SC", network scans,
+  manual selection, cell info lists and NITZ aren't there yet.
+- Dual-SIM variants (XT2019-2): one slot only (`Config::slot` 0).

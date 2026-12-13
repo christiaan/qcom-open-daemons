@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Binder glue (Android only): the `android.hardware.radio.*` V5 services
+//! for slot 1, registered as `<descriptor>/slot1` (`IRadioConfig` as
+//! `/default`).
+//!
+//! `generated.rs` (from `gen/gen_hal.py`) implements every interface
+//! method: the stubs answer at once, the rest call the `h_*` methods in
+//! `handwritten.rs`, which ask the [`Radio`] behind [`Shared`] and convert
+//! its answers (`convert.rs`). Responses are sent after the radio lock is
+//! released; indications come from [`Indications`], the radio's
+//! [`Callbacks`].
+
+use crate::radio::{error, Callbacks, Radio, SlotStatus};
+use crate::service::Shared;
+use binder::{BinderFeatures, Strong};
+use ril_core::aidl::{RadioState, SignalStrength};
+use ril_core::Config;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+pub(crate) use android_hardware_radio::aidl::android::hardware::radio as base;
+pub(crate) use android_hardware_radio_config::aidl::android::hardware::radio::config as cfg;
+pub(crate) use android_hardware_radio_data::aidl::android::hardware::radio::data;
+pub(crate) use android_hardware_radio_messaging::aidl::android::hardware::radio::messaging as msg;
+pub(crate) use android_hardware_radio_modem::aidl::android::hardware::radio::modem as mdm;
+pub(crate) use android_hardware_radio_network::aidl::android::hardware::radio::network as net;
+pub(crate) use android_hardware_radio_sim::aidl::android::hardware::radio::sim;
+pub(crate) use android_hardware_radio_voice::aidl::android::hardware::radio::voice;
+
+mod convert;
+#[rustfmt::skip]
+mod generated;
+mod handwritten;
+
+use base::RadioIndicationType::RadioIndicationType;
+
+type Slot = Shared<Arc<Indications>>;
+
+/// The `RadioResponseInfo` of a solicited answer.
+pub(crate) fn info(serial: i32, e: i32) -> base::RadioResponseInfo::RadioResponseInfo {
+    base::RadioResponseInfo::RadioResponseInfo {
+        r#type: base::RadioResponseType::RadioResponseType::SOLICITED,
+        r#serial: serial,
+        r#error: base::RadioError::RadioError(e),
+    }
+}
+
+fn get<T: Clone>(m: &Mutex<Option<T>>) -> Option<T> {
+    m.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn set<T>(m: &Mutex<Option<T>>, v: T) {
+    *m.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+}
+
+fn check(what: &str, r: binder::Result<()>) {
+    if let Err(e) = r {
+        warn!("{what}: {e:?}");
+    }
+}
+
+/// The indication callbacks Android registered (`setResponseFunctions`).
+#[derive(Default)]
+pub struct Indications {
+    config: Mutex<Option<Strong<dyn cfg::IRadioConfigIndication::IRadioConfigIndication>>>,
+    modem: Mutex<Option<Strong<dyn mdm::IRadioModemIndication::IRadioModemIndication>>>,
+    sim: Mutex<Option<Strong<dyn sim::IRadioSimIndication::IRadioSimIndication>>>,
+    network: Mutex<Option<Strong<dyn net::IRadioNetworkIndication::IRadioNetworkIndication>>>,
+}
+
+const UNSOLICITED: RadioIndicationType = RadioIndicationType::UNSOLICITED;
+
+impl Callbacks for Indications {
+    fn radio_state_changed(&self, state: RadioState) {
+        if let Some(i) = get(&self.modem) {
+            check(
+                "radioStateChanged",
+                i.r#radioStateChanged(UNSOLICITED, convert::radio_state(state)),
+            );
+        }
+    }
+
+    fn sim_status_changed(&self, slot: &SlotStatus) {
+        if let Some(i) = get(&self.sim) {
+            check("simStatusChanged", i.r#simStatusChanged(UNSOLICITED));
+        }
+        if let Some(i) = get(&self.config) {
+            check(
+                "simSlotsStatusChanged",
+                i.r#simSlotsStatusChanged(UNSOLICITED, &[convert::slot_status(slot)]),
+            );
+        }
+    }
+
+    fn network_state_changed(&self) {
+        if let Some(i) = get(&self.network) {
+            check("networkStateChanged", i.r#networkStateChanged(UNSOLICITED));
+        }
+    }
+
+    fn current_signal_strength(&self, s: &SignalStrength) {
+        if let Some(i) = get(&self.network) {
+            check(
+                "currentSignalStrength",
+                i.r#currentSignalStrength(UNSOLICITED, &convert::signal_strength(s)),
+            );
+        }
+    }
+}
+
+macro_rules! service {
+    ($(#[$doc:meta])* $name:ident, $resp:ty) => {
+        $(#[$doc])*
+        pub struct $name {
+            // The stubs (data, messaging, voice) use neither.
+            #[allow(dead_code)]
+            slot: Arc<Slot>,
+            #[allow(dead_code)]
+            ind: Arc<Indications>,
+            resp: Mutex<Option<Strong<$resp>>>,
+        }
+
+        impl $name {
+            fn new(slot: &Arc<Slot>, ind: &Arc<Indications>) -> Self {
+                $name {
+                    slot: slot.clone(),
+                    ind: ind.clone(),
+                    resp: Mutex::new(None),
+                }
+            }
+
+            /// Sends a response through the registered response callback
+            /// (logged and dropped if there is none yet).
+            fn respond(
+                &self,
+                f: impl FnOnce(&Strong<$resp>) -> binder::Result<()>,
+            ) -> binder::Result<()> {
+                match get(&self.resp) {
+                    Some(r) => check(concat!(stringify!($name), " response"), f(&r)),
+                    None => warn!("{}: response before setResponseFunctions", stringify!($name)),
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+service!(
+    /// `IRadioConfig/default`.
+    RadioConfig,
+    dyn cfg::IRadioConfigResponse::IRadioConfigResponse
+);
+service!(
+    /// `IRadioModem/slot1`.
+    RadioModem,
+    dyn mdm::IRadioModemResponse::IRadioModemResponse
+);
+service!(
+    /// `IRadioSim/slot1`.
+    RadioSim,
+    dyn sim::IRadioSimResponse::IRadioSimResponse
+);
+service!(
+    /// `IRadioNetwork/slot1`.
+    RadioNetwork,
+    dyn net::IRadioNetworkResponse::IRadioNetworkResponse
+);
+service!(
+    /// `IRadioData/slot1`: a stub. `setupDataCall` always fails, so no
+    /// PDN can come up whatever Android's settings say.
+    RadioData,
+    dyn data::IRadioDataResponse::IRadioDataResponse
+);
+service!(
+    /// `IRadioMessaging/slot1`: a stub until SMS (M9b).
+    RadioMessaging,
+    dyn msg::IRadioMessagingResponse::IRadioMessagingResponse
+);
+service!(
+    /// `IRadioVoice/slot1`: a stub (no calls, no emergency calls).
+    RadioVoice,
+    dyn voice::IRadioVoiceResponse::IRadioVoiceResponse
+);
+
+fn register(name: String, binder: binder::SpIBinder) -> bool {
+    match binder::add_service(&name, binder) {
+        Ok(()) => {
+            info!("registered {name}");
+            true
+        }
+        Err(e) => {
+            error!("registering {name}: {e:?}");
+            false
+        }
+    }
+}
+
+pub fn main() -> ExitCode {
+    info!("starting");
+    let ind = Arc::new(Indications::default());
+    let radio = Radio::new(Config::default(), ind.clone());
+    let slot = match Shared::new(radio) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            error!("eventfd: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    {
+        let slot = slot.clone();
+        std::thread::Builder::new()
+            .name("modem".into())
+            .spawn(move || slot.run())
+            .expect("spawn the modem thread");
+    }
+
+    let f = BinderFeatures::default;
+    let s1 = |d: &str| format!("{d}/slot1");
+    let mut ok = true;
+    ok &= register(
+        format!(
+            "{}/default",
+            <cfg::IRadioConfig::BpRadioConfig as cfg::IRadioConfig::IRadioConfig>::get_descriptor()
+        ),
+        cfg::IRadioConfig::BnRadioConfig::new_binder(RadioConfig::new(&slot, &ind), f())
+            .as_binder(),
+    );
+    ok &= register(
+        s1(<mdm::IRadioModem::BpRadioModem as mdm::IRadioModem::IRadioModem>::get_descriptor()),
+        mdm::IRadioModem::BnRadioModem::new_binder(RadioModem::new(&slot, &ind), f()).as_binder(),
+    );
+    ok &= register(
+        s1(<sim::IRadioSim::BpRadioSim as sim::IRadioSim::IRadioSim>::get_descriptor()),
+        sim::IRadioSim::BnRadioSim::new_binder(RadioSim::new(&slot, &ind), f()).as_binder(),
+    );
+    ok &= register(
+        s1(<net::IRadioNetwork::BpRadioNetwork as net::IRadioNetwork::IRadioNetwork>::get_descriptor()),
+        net::IRadioNetwork::BnRadioNetwork::new_binder(RadioNetwork::new(&slot, &ind), f())
+            .as_binder(),
+    );
+    ok &= register(
+        s1(<data::IRadioData::BpRadioData as data::IRadioData::IRadioData>::get_descriptor()),
+        data::IRadioData::BnRadioData::new_binder(RadioData::new(&slot, &ind), f()).as_binder(),
+    );
+    ok &= register(
+        s1(<msg::IRadioMessaging::BpRadioMessaging as msg::IRadioMessaging::IRadioMessaging>::get_descriptor()),
+        msg::IRadioMessaging::BnRadioMessaging::new_binder(RadioMessaging::new(&slot, &ind), f())
+            .as_binder(),
+    );
+    ok &= register(
+        s1(<voice::IRadioVoice::BpRadioVoice as voice::IRadioVoice::IRadioVoice>::get_descriptor()),
+        voice::IRadioVoice::BnRadioVoice::new_binder(RadioVoice::new(&slot, &ind), f()).as_binder(),
+    );
+    if !ok {
+        return ExitCode::FAILURE;
+    }
+    binder::ProcessState::start_thread_pool();
+    binder::ProcessState::join_thread_pool();
+    ExitCode::SUCCESS
+}
