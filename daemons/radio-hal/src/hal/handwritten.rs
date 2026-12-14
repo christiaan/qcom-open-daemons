@@ -567,13 +567,68 @@ impl RadioData {
     }
 }
 
+// ----- IRadioVoice -----
+
 impl RadioVoice {
     pub(super) fn h_setResponseFunctions(
         &self,
         r: &Resp<dyn voice::IRadioVoiceResponse::IRadioVoiceResponse>,
-        _i: &Resp<dyn voice::IRadioVoiceIndication::IRadioVoiceIndication>,
+        i: &Resp<dyn voice::IRadioVoiceIndication::IRadioVoiceIndication>,
     ) -> binder::Result<()> {
         set(&self.resp, r.clone());
+        set(&self.ind.voice, i.clone());
         Ok(())
+    }
+
+    pub(super) fn h_dial(&self, serial: i32, d: &voice::Dial::Dial) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.dial(&d.r#address, d.r#clir));
+        self.respond(|r| r.r#dialResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_acceptCall(&self, serial: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.accept_call());
+        self.respond(|r| r.r#acceptCallResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_rejectCall(&self, serial: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.reject_call());
+        self.respond(|r| r.r#rejectCallResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_hangup(&self, serial: i32, gsm_index: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.hangup(gsm_index));
+        self.respond(|r| r.r#hangupConnectionResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_getCurrentCalls(&self, serial: i32) -> binder::Result<()> {
+        let (e, calls) = self.slot.with(|r| r.current_calls());
+        let calls: Vec<_> = calls.iter().map(convert::call).collect();
+        self.respond(|r| r.r#getCurrentCallsResponse(&info(serial, e), &calls))
+    }
+
+    pub(super) fn h_sendDtmf(&self, serial: i32, s: &str) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.burst_dtmf(s));
+        self.respond(|r| r.r#sendDtmfResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_startDtmf(&self, serial: i32, s: &str) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.start_dtmf(s));
+        self.respond(|r| r.r#startDtmfResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_stopDtmf(&self, serial: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.stop_dtmf());
+        self.respond(|r| r.r#stopDtmfResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_sendBurstDtmf(
+        &self,
+        serial: i32,
+        dtmf: &str,
+        _on: i32,
+        _off: i32,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.burst_dtmf(dtmf));
+        self.respond(|r| r.r#sendBurstDtmfResponse(&info(serial, e)))
     }
 }

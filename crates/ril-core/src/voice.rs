@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Voice calls: `IRadioVoice` requests mapped to QMI Voice, and the
+//! modem's call list mapped to `getCurrentCalls` / `callStateChanged`.
+//!
+//! - [`dial_string`]: Android's `Dial` (address, CLIR) becomes the string
+//!   Dial Call takes. CLIR invocation and suppression are the GSM
+//!   supplementary-service prefixes `#31#` and `*31#` (3GPP TS 22.030);
+//!   whether the modem honours them is to be checked on the phone.
+//! - [`calls`]: QMI calls to AIDL calls. A call in a state Android has no
+//!   word for (disconnecting, end) is left out, which is how Android sees
+//!   a call end. Set-up of an MO call counts as dialing.
+//! - [`CallTable`]: the last list seen, to report `callStateChanged` only
+//!   when the list Android would read has changed, and to find the call
+//!   `acceptCall` and `rejectCall` mean (Android doesn't pass an index).
+//!
+//! Privacy: numbers stay [`Sensitive`] and are never formatted here.
+//!
+//! Sources: AOSP `hardware/interfaces/radio/aidl` (IRadioVoice, Call,
+//! Dial, RadioError), libqmi's Voice JSON and enums, 3GPP TS 22.030 and
+//! 24.008 (type of number).
+
+use crate::aidl::radio_error;
+use qmi::voice::{call_state, direction, presentation, AllCallInfo};
+use qmi::Sensitive;
+
+/// `Call.STATE_*`.
+pub mod state {
+    pub const ACTIVE: i32 = 0;
+    pub const HOLDING: i32 = 1;
+    pub const DIALING: i32 = 2;
+    pub const ALERTING: i32 = 3;
+    pub const INCOMING: i32 = 4;
+    pub const WAITING: i32 = 5;
+}
+
+/// `Call.PRESENTATION_*`.
+pub mod pres {
+    pub const ALLOWED: i32 = 0;
+    pub const RESTRICTED: i32 = 1;
+    pub const UNKNOWN: i32 = 2;
+}
+
+/// `Dial.CLIR_*`.
+pub mod clir {
+    pub const DEFAULT: i32 = 0;
+    pub const INVOCATION: i32 = 1;
+    pub const SUPPRESSION: i32 = 2;
+}
+
+/// The longest number accepted: the TS 24.008 called party BCD number
+/// holds 40 digits; 64 leaves room for the CLIR prefix and a `+`.
+pub const MAX_NUMBER: usize = 64;
+
+/// `android.hardware.radio.voice.Call`, the fields that are set. The rest
+/// (`uusInfo`, `audioQuality`, `forwardedNumber`, `name` ...) take the
+/// AIDL defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// `Call.STATE_*`.
+    pub state: i32,
+    /// The modem's call id (1 and up): what `hangup` is given.
+    pub index: i32,
+    /// Type of address, TS 24.008: 145 international, 129 other.
+    pub toa: i32,
+    pub is_mpty: bool,
+    pub is_mt: bool,
+    /// `Call.PRESENTATION_*` of the number.
+    pub number_presentation: i32,
+    pub number: Sensitive<String>,
+}
+
+/// The string for Dial Call, or the `RadioError` to answer at once. Only
+/// digits, `*`, `#` and a leading `+` are dialed: Android has already
+/// stripped separators, and pause/wait characters have no meaning here.
+pub fn dial_string(address: &str, clir_mode: i32) -> Result<String, i32> {
+    let body_ok = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_digit() || c == '*' || c == '#')
+    };
+    let digits = address.strip_prefix('+').unwrap_or(address);
+    if digits.is_empty() || !body_ok(digits) || address.len() > MAX_NUMBER - 4 {
+        return Err(radio_error::INVALID_ARGUMENTS);
+    }
+    let prefix = match clir_mode {
+        clir::DEFAULT => "",
+        clir::INVOCATION => "#31#",
+        clir::SUPPRESSION => "*31#",
+        _ => return Err(radio_error::INVALID_ARGUMENTS),
+    };
+    Ok(format!("{prefix}{address}"))
+}
+
+/// Whether `c` is a DTMF character: 0-9, `*`, `#`, A-D (TS 23.014).
+pub fn is_dtmf_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '*' | '#' | 'A'..='D')
+}
+
+/// A call id as `hangup`'s `gsmIndex`.
+pub fn call_id(index: i32) -> Result<u8, i32> {
+    u8::try_from(index)
+        .ok()
+        .filter(|&i| i != 0)
+        .ok_or(radio_error::INVALID_ARGUMENTS)
+}
+
+/// `Call.STATE_*` of a QMI call state, `None` for a call Android no
+/// longer lists.
+pub fn aidl_state(qmi_state: u8, qmi_direction: u8) -> Option<i32> {
+    Some(match qmi_state {
+        call_state::ORIGINATION | call_state::CC_IN_PROGRESS => state::DIALING,
+        call_state::SETUP if qmi_direction == direction::MO => state::DIALING,
+        call_state::ALERTING => state::ALERTING,
+        call_state::INCOMING => state::INCOMING,
+        call_state::CONVERSATION => state::ACTIVE,
+        call_state::HOLD => state::HOLDING,
+        call_state::WAITING => state::WAITING,
+        // An MT call in SETUP isn't ringing yet; the modem follows with
+        // INCOMING.
+        _ => return None,
+    })
+}
+
+/// The calls Android lists, by call id.
+pub fn calls(info: &AllCallInfo) -> Vec<Call> {
+    let mut out: Vec<Call> = info
+        .calls
+        .iter()
+        .filter_map(|c| {
+            let st = aidl_state(c.state, c.direction)?;
+            let party = info.party(c.id);
+            let number = party.map(|p| p.number.expose().clone()).unwrap_or_default();
+            Some(Call {
+                state: st,
+                index: i32::from(c.id),
+                toa: if number.starts_with('+') { 145 } else { 129 },
+                is_mpty: c.multipart,
+                is_mt: c.direction == direction::MT,
+                number_presentation: match party.map(|p| p.presentation) {
+                    Some(presentation::ALLOWED) => pres::ALLOWED,
+                    Some(presentation::RESTRICTED) => pres::RESTRICTED,
+                    _ => pres::UNKNOWN,
+                },
+                number: Sensitive::new(number),
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| c.index);
+    out
+}
+
+/// The last call list seen.
+#[derive(Debug, Default)]
+pub struct CallTable {
+    calls: Vec<Call>,
+}
+
+impl CallTable {
+    /// Records `info`; true if the list Android reads changed (the
+    /// caller then sends `callStateChanged`).
+    pub fn update(&mut self, info: &AllCallInfo) -> bool {
+        let new = calls(info);
+        let changed = new != self.calls;
+        self.calls = new;
+        changed
+    }
+
+    /// Forgets every call (the modem went away); true if there were any.
+    pub fn clear(&mut self) -> bool {
+        let had = !self.calls.is_empty();
+        self.calls.clear();
+        had
+    }
+
+    pub fn calls(&self) -> &[Call] {
+        &self.calls
+    }
+
+    /// The call `acceptCall` answers: the ringing one, else a waiting one.
+    pub fn to_answer(&self) -> Option<u8> {
+        self.find(state::INCOMING)
+            .or_else(|| self.find(state::WAITING))
+    }
+
+    /// The call `rejectCall` ends: the ringing one only. Ending a waiting
+    /// call is `hangupWaitingOrBackground`, not supported yet.
+    pub fn to_reject(&self) -> Option<u8> {
+        self.find(state::INCOMING)
+    }
+
+    /// The call DTMF goes to: the active one.
+    pub fn active(&self) -> Option<u8> {
+        self.find(state::ACTIVE)
+    }
+
+    fn find(&self, st: i32) -> Option<u8> {
+        self.calls
+            .iter()
+            .find(|c| c.state == st)
+            .and_then(|c| u8::try_from(c.index).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qmi::voice::{mode, Call as QCall, RemoteParty};
+
+    fn q(id: u8, st: u8, dir: u8) -> QCall {
+        QCall {
+            id,
+            state: st,
+            call_type: 0,
+            direction: dir,
+            mode: mode::GSM,
+            multipart: false,
+            als: 0,
+        }
+    }
+
+    fn info(calls: Vec<QCall>, parties: &[(u8, u8, &str)]) -> AllCallInfo {
+        AllCallInfo {
+            calls,
+            remote_parties: parties
+                .iter()
+                .map(|&(id, p, n)| RemoteParty {
+                    id,
+                    presentation: p,
+                    number: Sensitive::new(n.to_string()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dial_strings() {
+        assert_eq!(
+            dial_string("0201234567", clir::DEFAULT).unwrap(),
+            "0201234567"
+        );
+        assert_eq!(
+            dial_string("+31201234567", clir::DEFAULT).unwrap(),
+            "+31201234567"
+        );
+        assert_eq!(dial_string("112", clir::INVOCATION).unwrap(), "#31#112");
+        assert_eq!(dial_string("0612", clir::SUPPRESSION).unwrap(), "*31#0612");
+        assert_eq!(dial_string("*#06#", clir::DEFAULT).unwrap(), "*#06#");
+        for bad in ["", "+", "12 34", "12,3", "1+2", "abc", &"1".repeat(61)] {
+            assert_eq!(
+                dial_string(bad, clir::DEFAULT),
+                Err(radio_error::INVALID_ARGUMENTS),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(dial_string("1", 9), Err(radio_error::INVALID_ARGUMENTS));
+        assert!(is_dtmf_digit('5') && is_dtmf_digit('#') && is_dtmf_digit('C'));
+        assert!(!is_dtmf_digit('E') && !is_dtmf_digit('a') && !is_dtmf_digit(' '));
+        assert_eq!(call_id(1), Ok(1));
+        assert_eq!(call_id(0), Err(radio_error::INVALID_ARGUMENTS));
+        assert_eq!(call_id(256), Err(radio_error::INVALID_ARGUMENTS));
+        assert_eq!(call_id(-1), Err(radio_error::INVALID_ARGUMENTS));
+    }
+
+    #[test]
+    fn state_mapping() {
+        let mo = direction::MO;
+        let mt = direction::MT;
+        assert_eq!(
+            aidl_state(call_state::ORIGINATION, mo),
+            Some(state::DIALING)
+        );
+        assert_eq!(
+            aidl_state(call_state::CC_IN_PROGRESS, mo),
+            Some(state::DIALING)
+        );
+        assert_eq!(aidl_state(call_state::SETUP, mo), Some(state::DIALING));
+        assert_eq!(aidl_state(call_state::SETUP, mt), None);
+        assert_eq!(aidl_state(call_state::ALERTING, mo), Some(state::ALERTING));
+        assert_eq!(aidl_state(call_state::INCOMING, mt), Some(state::INCOMING));
+        assert_eq!(
+            aidl_state(call_state::CONVERSATION, mo),
+            Some(state::ACTIVE)
+        );
+        assert_eq!(aidl_state(call_state::HOLD, mo), Some(state::HOLDING));
+        assert_eq!(aidl_state(call_state::WAITING, mt), Some(state::WAITING));
+        assert_eq!(aidl_state(call_state::DISCONNECTING, mo), None);
+        assert_eq!(aidl_state(call_state::END, mo), None);
+    }
+
+    #[test]
+    fn call_list_maps() {
+        let i = info(
+            vec![
+                q(2, call_state::HOLD, direction::MO),
+                q(1, call_state::CONVERSATION, direction::MT),
+                q(3, call_state::END, direction::MO),
+            ],
+            &[
+                (1, presentation::ALLOWED, "+31201234567"),
+                (2, presentation::RESTRICTED, "0612"),
+            ],
+        );
+        let c = calls(&i);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (c[0].index, c[0].state, c[0].toa, c[0].is_mt),
+            (1, state::ACTIVE, 145, true)
+        );
+        assert_eq!(c[0].number.expose(), "+31201234567");
+        assert_eq!((c[1].index, c[1].state, c[1].toa), (2, state::HOLDING, 129));
+        assert_eq!(c[1].number_presentation, pres::RESTRICTED);
+        assert!(!format!("{c:?}").contains("0612"));
+
+        // No party reported: empty number, unknown presentation.
+        let c = calls(&info(
+            vec![q(1, call_state::ORIGINATION, direction::MO)],
+            &[],
+        ));
+        assert_eq!(c[0].number.expose(), "");
+        assert_eq!(c[0].number_presentation, pres::UNKNOWN);
+    }
+
+    #[test]
+    fn table_reports_changes_and_picks_calls() {
+        let mut t = CallTable::default();
+        let ring = info(
+            vec![q(1, call_state::INCOMING, direction::MT)],
+            &[(1, 0, "123")],
+        );
+        assert!(t.update(&ring));
+        assert!(!t.update(&ring), "same list: no new callStateChanged");
+        assert_eq!((t.to_answer(), t.to_reject()), (Some(1), Some(1)));
+
+        let two = info(
+            vec![
+                q(1, call_state::CONVERSATION, direction::MT),
+                q(2, call_state::WAITING, direction::MT),
+            ],
+            &[],
+        );
+        assert!(t.update(&two));
+        assert_eq!((t.to_answer(), t.to_reject()), (Some(2), None));
+
+        // The end of the last call: an empty list, once.
+        assert!(t.update(&info(vec![q(1, call_state::END, direction::MT)], &[])));
+        assert!(t.calls().is_empty());
+        assert_eq!(t.to_answer(), None);
+        assert!(!t.clear());
+        t.update(&ring);
+        assert!(t.clear());
+    }
+}

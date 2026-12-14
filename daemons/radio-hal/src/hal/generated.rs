@@ -533,7 +533,7 @@ impl binder::Interface for RadioVoice {}
 
 impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadioVoice::IRadioVoice for RadioVoice {
     fn r#acceptCall(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#acceptCallResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_acceptCall(_arg_serial)
     }
     fn r#cancelPendingUssd(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#cancelPendingUssdResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -542,7 +542,7 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.respond(|r| r.r#conferenceResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#dial(&self, _arg_serial: i32, _arg_dialInfo: &android_hardware_radio_voice::aidl::android::hardware::radio::voice::Dial::Dial) -> binder::Result<()> {
-        self.respond(|r| r.r#dialResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_dial(_arg_serial, _arg_dialInfo)
     }
     fn r#emergencyDial(&self, _arg_serial: i32, _arg_dialInfo: &android_hardware_radio_voice::aidl::android::hardware::radio::voice::Dial::Dial, _arg_categories: i32, _arg_urns: &[String], _arg_routing: android_hardware_radio_voice::aidl::android::hardware::radio::voice::EmergencyCallRouting::EmergencyCallRouting, _arg_hasKnownUserIntentEmergency: bool, _arg_isTesting: bool) -> binder::Result<()> {
         self.respond(|r| r.r#emergencyDialResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -566,7 +566,7 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.respond(|r| r.r#getClirResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0, 0))
     }
     fn r#getCurrentCalls(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#getCurrentCallsResponse(&info(_arg_serial, error::NONE), &[]))
+        self.h_getCurrentCalls(_arg_serial)
     }
     fn r#getLastCallFailCause(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#getLastCallFailCauseResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
@@ -584,7 +584,7 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.respond(|r| r.r#handleStkCallSetupRequestFromSimResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#hangup(&self, _arg_serial: i32, _arg_gsmIndex: i32) -> binder::Result<()> {
-        Ok(())
+        self.h_hangup(_arg_serial, _arg_gsmIndex)
     }
     fn r#hangupForegroundResumeBackground(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#hangupForegroundResumeBackgroundResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -596,19 +596,19 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.respond(|r| r.r#isVoNrEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), false))
     }
     fn r#rejectCall(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#rejectCallResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_rejectCall(_arg_serial)
     }
     fn r#responseAcknowledgement(&self) -> binder::Result<()> {
         Ok(())
     }
     fn r#sendBurstDtmf(&self, _arg_serial: i32, _arg_dtmf: &str, _arg_on: i32, _arg_off: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#sendBurstDtmfResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_sendBurstDtmf(_arg_serial, _arg_dtmf, _arg_on, _arg_off)
     }
     fn r#sendCdmaFeatureCode(&self, _arg_serial: i32, _arg_featureCode: &str) -> binder::Result<()> {
         self.respond(|r| r.r#sendCdmaFeatureCodeResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#sendDtmf(&self, _arg_serial: i32, _arg_s: &str) -> binder::Result<()> {
-        self.respond(|r| r.r#sendDtmfResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_sendDtmf(_arg_serial, _arg_s)
     }
     fn r#sendUssd(&self, _arg_serial: i32, _arg_ussd: &str) -> binder::Result<()> {
         self.respond(|r| r.r#sendUssdResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -641,10 +641,10 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.respond(|r| r.r#setVoNrEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#startDtmf(&self, _arg_serial: i32, _arg_s: &str) -> binder::Result<()> {
-        self.respond(|r| r.r#startDtmfResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_startDtmf(_arg_serial, _arg_s)
     }
     fn r#stopDtmf(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#stopDtmfResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_stopDtmf(_arg_serial)
     }
     fn r#switchWaitingOrHoldingAndActive(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#switchWaitingOrHoldingAndActiveResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))

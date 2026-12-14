@@ -21,8 +21,9 @@
 //!   [`dms::Dms`] (revision, ids, operating mode), [`nas::Nas`] (serving
 //!   system, signal, operator names, their indications), [`uim::Uim`]
 //!   (card status, SIM file reads, PIN verify/unblock/change),
-//!   [`wms::Wms`] (raw SMS send, read, event report, ack) and [`loc::Loc`]
-//!   (GNSS session, NMEA, satellites, position). Each module also has the
+//!   [`wms::Wms`] (raw SMS send, read, event report, ack), [`voice::Voice`]
+//!   (dial, answer, end, call list and its indication, DTMF) and
+//!   [`loc::Loc`] (GNSS session, NMEA, satellites, position). Each module also has the
 //!   request encoders and response/indication parsers on their own, and
 //!   [`service`] has the service numbers. Identifiers, PDUs, SIM file
 //!   contents, cell ids and positions decode to [`Sensitive`], whose
@@ -65,6 +66,7 @@ pub mod dms;
 pub mod loc;
 pub mod nas;
 pub mod uim;
+pub mod voice;
 pub mod wms;
 
 pub use client::{Client, IndicationHandler};

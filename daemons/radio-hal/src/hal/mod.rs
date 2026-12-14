@@ -68,6 +68,7 @@ pub struct Indications {
     sim: Mutex<Option<Strong<dyn sim::IRadioSimIndication::IRadioSimIndication>>>,
     network: Mutex<Option<Strong<dyn net::IRadioNetworkIndication::IRadioNetworkIndication>>>,
     messaging: Mutex<Option<Strong<dyn msg::IRadioMessagingIndication::IRadioMessagingIndication>>>,
+    voice: Mutex<Option<Strong<dyn voice::IRadioVoiceIndication::IRadioVoiceIndication>>>,
 }
 
 const UNSOLICITED: RadioIndicationType = RadioIndicationType::UNSOLICITED;
@@ -135,13 +136,19 @@ impl Callbacks for Indications {
             check("newSmsOnSim", i.r#newSmsOnSim(UNSOLICITED, record));
         }
     }
+
+    fn call_state_changed(&self) {
+        if let Some(i) = get(&self.voice) {
+            check("callStateChanged", i.r#callStateChanged(UNSOLICITED));
+        }
+    }
 }
 
 macro_rules! service {
     ($(#[$doc:meta])* $name:ident, $resp:ty) => {
         $(#[$doc])*
         pub struct $name {
-            // The stubs (data, voice) use neither.
+            // The data stub uses neither.
             #[allow(dead_code)]
             slot: Arc<Slot>,
             #[allow(dead_code)]
@@ -207,7 +214,9 @@ service!(
     dyn msg::IRadioMessagingResponse::IRadioMessagingResponse
 );
 service!(
-    /// `IRadioVoice/slot1`: a stub (no calls, no emergency calls).
+    /// `IRadioVoice/slot1`: CS calls over QMI Voice (dial, answer,
+    /// reject, hang up, DTMF, call list); no emergency calls, no
+    /// conference, hold or supplementary services.
     RadioVoice,
     dyn voice::IRadioVoiceResponse::IRadioVoiceResponse
 );
@@ -249,7 +258,7 @@ pub fn main() -> ExitCode {
     info!("starting");
     let ind = Arc::new(Indications::default());
     // Limited service is reported as emergency only (`_EM`) even though
-    // IRadioVoice is still a stub: Android then shows "emergency calls
+    // IRadioVoice has no emergencyDial yet: Android then shows "emergency calls
     // only" and offers the emergency dialer, as the owner wants (#222).
     let config = Config {
         emergency_calls: true,

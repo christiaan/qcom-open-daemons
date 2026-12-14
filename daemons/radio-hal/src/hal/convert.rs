@@ -8,11 +8,12 @@
 // The CDMA and EVDO fields are deprecated but still in the parcelables.
 #![allow(deprecated)]
 
-use super::{base, cfg, mdm, msg, net, sim};
+use super::{base, cfg, mdm, msg, net, sim, voice};
 use crate::radio::SlotStatus;
 use ril_core::aidl as m;
 use ril_core::aidl::VALUE_UNAVAILABLE as U;
 use ril_core::sms;
+use ril_core::voice as calls;
 
 pub fn radio_state(s: m::RadioState) -> mdm::RadioState::RadioState {
     mdm::RadioState::RadioState(s as i32)
@@ -275,5 +276,19 @@ pub fn send_sms_result(r: &sms::SendResult) -> msg::SendSmsResult::SendSmsResult
         r#messageRef: r.message_ref,
         r#ackPDU: String::new(),
         r#errorCode: r.error_code,
+    }
+}
+
+pub fn call(c: &calls::Call) -> voice::Call::Call {
+    voice::Call::Call {
+        r#state: c.state,
+        r#index: c.index,
+        r#toa: c.toa,
+        r#isMpty: c.is_mpty,
+        r#isMT: c.is_mt,
+        r#isVoice: true,
+        r#number: c.number.expose().clone(),
+        r#numberPresentation: c.number_presentation,
+        ..Default::default()
     }
 }

@@ -29,6 +29,10 @@
 //!    Raw Send PDU and its answer, MT message kinds, ack causes, SMSC
 //!    address and cell broadcast ranges.
 //!
+//! 6. [`voice`] maps `IRadioVoice` to QMI Voice: the dial string, call ids
+//!    for hangup, the QMI call list as `Call`s and a table that tells when
+//!    `callStateChanged` is due.
+//!
 //! The mapping modules ([`modem`], [`sim`], [`network`], [`files`],
 //! [`text`]) can also be used on their own.
 //!
@@ -60,5 +64,6 @@ pub mod sms;
 pub mod startup;
 mod state;
 pub mod text;
+pub mod voice;
 
 pub use state::{CardToken, Config, Event, Notification, PlmnNameRequest, RilState};

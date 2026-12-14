@@ -63,7 +63,10 @@ HANDWRITTEN = {
         "acknowledgeLastIncomingGsmSms", "getSmscAddress", "setSmscAddress",
         "setGsmBroadcastConfig", "setGsmBroadcastActivation", "getGsmBroadcastConfig",
     },
-    "IRadioVoice": {"setResponseFunctions"},
+    "IRadioVoice": {
+        "setResponseFunctions", "dial", "acceptCall", "rejectCall", "hangup",
+        "getCurrentCalls", "sendDtmf", "startDtmf", "stopDtmf", "sendBurstDtmf",
+    },
 }
 
 # Requests answered RadioError NONE with default values: settings the modem
@@ -84,8 +87,7 @@ SUCCEED = {
     # Android passes its own memory state in each ack's cause; the modem
     # needs no separate report.
     "IRadioMessaging": {"reportSmsMemoryStatus"},
-    # No calls exist (Android polls the list after every radio change).
-    "IRadioVoice": {"getCurrentCalls"},
+    "IRadioVoice": set(),
 }
 
 PRIMITIVES = {

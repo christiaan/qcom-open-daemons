@@ -6,7 +6,7 @@
 //! services leave.
 
 use crate::radio::{Callbacks, Clients, Radio, Svc};
-use qmi::{dms, nas, uim, wms};
+use qmi::{dms, nas, uim, voice, wms};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, MutexGuard};
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 /// How long one wait for a modem service lasts before it is logged and
 /// started again.
 const SERVICE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long to wait for the Voice service once the others are up.
+const VOICE_WAIT: Duration = Duration::from_secs(5);
 
 /// One slot's radio behind a mutex, plus an eventfd that wakes the modem
 /// thread when a binder thread saw the modem leave.
@@ -96,7 +99,7 @@ impl<C: Callbacks + Send> Shared<C> {
                 .with_clients(|c| {
                     Svc::ALL
                         .iter()
-                        .map(|&s| (s, c.client(s).transport().as_raw_fd()))
+                        .filter_map(|&s| Some((s, c.client(s)?.transport().as_raw_fd())))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -171,6 +174,9 @@ fn connect() -> Clients<qrtr::Socket> {
                 uim: uim::Uim::connect(SERVICE_WAIT)?,
                 wms: wms::Wms::connect(SERVICE_WAIT)?,
                 wms_tx: Some(wms::Wms::connect(SERVICE_WAIT)?),
+                // The modem publishes it with the others; if not, SMS and
+                // registration still work.
+                voice: voice::Voice::connect(VOICE_WAIT).ok(),
             })
         })();
         match c {

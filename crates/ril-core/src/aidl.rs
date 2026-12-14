@@ -215,6 +215,7 @@ pub mod radio_error {
     pub const NO_MEMORY: i32 = 37;
     pub const INTERNAL_ERR: i32 = 38;
     pub const SIM_ERR: i32 = 43;
+    pub const INVALID_STATE: i32 = 41;
     pub const INVALID_ARGUMENTS: i32 = 44;
     pub const INVALID_SIM_STATE: i32 = 45;
 }

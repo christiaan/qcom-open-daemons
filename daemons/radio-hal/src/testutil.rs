@@ -6,7 +6,7 @@
 
 use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
 use qmi::uim::{app_state, app_type, card_state, pin_state};
-use qmi::{dms, nas, uim, wms, Message, MessageType, Transport};
+use qmi::{dms, nas, uim, voice, wms, Message, MessageType, Transport};
 use qrtr::{Addr, CtrlPacket, PORT_CTRL};
 use ril_core::aidl::{RadioState, SignalStrength};
 use ril_core::Config;
@@ -200,6 +200,7 @@ pub enum Cb {
     NewSms(Vec<u8>),
     StatusReport(Vec<u8>),
     SmsOnSim(i32),
+    CallState,
 }
 
 #[derive(Default)]
@@ -253,14 +254,18 @@ impl Callbacks for Recorder {
     fn new_sms_on_sim(&self, record: i32) {
         self.push(Cb::SmsOnSim(record));
     }
+    fn call_state_changed(&self) {
+        self.push(Cb::CallState);
+    }
 }
 
-/// A modem with DMS, NAS, UIM and WMS, answering the start-up requests.
+/// A modem with DMS, NAS, UIM, WMS and Voice, answering the start-up requests.
 pub struct Modem {
     pub dms: Rc<MockSvc>,
     pub nas: Rc<MockSvc>,
     pub uim: Rc<MockSvc>,
     pub wms: Rc<MockSvc>,
+    pub voice: Rc<MockSvc>,
 }
 
 impl Modem {
@@ -270,7 +275,11 @@ impl Modem {
             nas: MockSvc::new(0x11),
             uim: MockSvc::new(0x12),
             wms: MockSvc::new(0x13),
+            voice: MockSvc::new(0x14),
         };
+        m.voice.reply(voice::msg::INDICATION_REGISTER, ok(&[]));
+        m.voice
+            .reply(voice::msg::GET_ALL_CALL_INFO, ok(&[0x10, 1, 0, 0]));
         m.wms.reply(wms::msg::EVENT_REPORT, ok(&[]));
         m.wms.reply(wms::msg::SET_ROUTES, ok(&[]));
         m.dms.reply(dms::msg::EVENT_REPORT, ok(&[]));
@@ -302,6 +311,7 @@ impl Modem {
             uim: uim::Uim::new(c(&self.uim)),
             wms: wms::Wms::new(c(&self.wms)),
             wms_tx: Some(wms::Wms::new(c(&self.wms))),
+            voice: Some(voice::Voice::new(c(&self.voice))),
         }
     }
 
