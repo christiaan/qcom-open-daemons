@@ -8,13 +8,14 @@
 //! come back through a channel to the callback thread, which converts
 //! them (`convert.rs`) and calls the registered `IGnssCallback`, holding
 //! the framework's wakelock around each report. The extensions the AIDL
-//! requires are stubs (`stubs.rs`); the nullable ones are null.
+//! requires are stubs (`stubs.rs`); the nullable ones fail with
+//! UNSUPPORTED_OPERATION (`not_offered`), never a null binder.
 
 #![allow(non_snake_case)]
 
 use crate::gnss::Gnss;
 use crate::service::Shared;
-use binder::{BinderFeatures, Interface, Strong};
+use binder::{BinderFeatures, ExceptionCode, Interface, Status, Strong};
 use gnss_core::{Callback, Request, CAPABILITIES};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +36,20 @@ const YEAR_OF_HW: i32 = 2019;
 const SYSTEM_NAME: &str = "qcom-open-daemons gnss-hal-open (QMI LOC, standalone)";
 
 type Cb = Strong<dyn IGnssCallback>;
+
+/// The answer to every `@nullable` `getExtension*` this HAL doesn't
+/// implement. The AIDL allows a null return, but the framework's JNI
+/// (`frameworks/base/services/core/jni/gnss/Gnss.cpp`, Android 17)
+/// only checks the call's status: on success it wraps the returned
+/// binder, null or not, and later null checks see a wrapper. PSDS,
+/// geofence and measurement corrections get `setCallback` in
+/// `GnssNative.init`, batching and navigation messages later, so a null
+/// binder made system_server crash at boot (SIGSEGV in
+/// `GnssPsdsAidl::setCallback`, doha_android#227). A failed status makes
+/// the JNI keep no wrapper, and every later use checks for that.
+fn not_offered<T>() -> binder::Result<Option<T>> {
+    Err(Status::from(ExceptionCode::UNSUPPORTED_OPERATION))
+}
 
 fn check(what: &str, r: binder::Result<()>) {
     if let Err(e) = r {
@@ -180,21 +195,22 @@ impl IGnss for GnssHal {
         Ok(())
     }
 
-    // Nullable extensions: not offered.
+    // Nullable extensions: not offered, answered UNSUPPORTED_OPERATION
+    // rather than a null binder (see `not_offered`).
     fn getExtensionPsds(&self) -> binder::Result<Option<Strong<dyn g::IGnssPsds::IGnssPsds>>> {
-        Ok(None)
+        not_offered()
     }
 
     fn getExtensionGnssBatching(
         &self,
     ) -> binder::Result<Option<Strong<dyn g::IGnssBatching::IGnssBatching>>> {
-        Ok(None)
+        not_offered()
     }
 
     fn getExtensionGnssGeofence(
         &self,
     ) -> binder::Result<Option<Strong<dyn g::IGnssGeofence::IGnssGeofence>>> {
-        Ok(None)
+        not_offered()
     }
 
     fn getExtensionGnssNavigationMessage(
@@ -202,7 +218,7 @@ impl IGnss for GnssHal {
     ) -> binder::Result<
         Option<Strong<dyn g::IGnssNavigationMessageInterface::IGnssNavigationMessageInterface>>,
     > {
-        Ok(None)
+        not_offered()
     }
 
     fn getExtensionMeasurementCorrections(
@@ -214,7 +230,7 @@ impl IGnss for GnssHal {
             >,
         >,
     >{
-        Ok(None)
+        not_offered()
     }
 
     // Required extensions: stubs.

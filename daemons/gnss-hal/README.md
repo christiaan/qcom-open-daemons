@@ -19,7 +19,7 @@ libqmi's `qmi-service-loc.json`; no code from any vendor GNSS HAL,
 | `start`, `stop`, `close` | LOC Register Events (once per connection), Set Operation Mode standalone, Start (periodic, no intermediate reports), Stop; `gnssStatusCb` SESSION_BEGIN/END and ENGINE_ON/OFF |
 | reports | `gnssLocationCb` for final fixes of our session only (a failed, timed-out or foreign-session report gives nothing: no fake fix), `gnssSvStatusCb` after `startSvStatus`, `gnssNmeaCb` per sentence after `startNmea`; each between `gnssAcquireWakelockCb`/`gnssReleaseWakelockCb` |
 | `injectTime`, `injectLocation`, `injectBestLocation`, `deleteAidingData` | accepted and ignored |
-| `getExtensionPsds`, `...Batching`, `...Geofence`, `...NavigationMessage`, `...MeasurementCorrections` | null (the AIDL allows it) |
+| `getExtensionPsds`, `...Batching`, `...Geofence`, `...NavigationMessage`, `...MeasurementCorrections` | fail with `UNSUPPORTED_OPERATION`. The AIDL allows null, but Android 17's JNI only checks the status and wraps a null binder, which crashed system_server in `GnssPsdsAidl::setCallback` (doha_android#227); a failed status makes it keep no interface |
 | `getExtensionGnssConfiguration`, `...Measurement`, `...PowerIndication`, `...AGnss`, `...AGnssRil`, `...GnssDebug`, `...VisibilityControl`, `...AntennaInfo`, `...AssistanceInterface` | stubs (`src/hal/stubs.rs`): accept every call, advertise no capability; power indication answers each request with an all-zero report, debug data is empty |
 
 Not there yet: A-GNSS (SUPL), XTRA/PSDS injection, time injection (both
