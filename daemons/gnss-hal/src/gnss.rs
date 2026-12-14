@@ -94,6 +94,7 @@ impl<T: Transport, C: Callbacks> Gnss<T, C> {
     }
 
     /// The LOC session id running on the modem, if any.
+    #[cfg(test)]
     pub fn session(&self) -> Option<u8> {
         self.state.session()
     }

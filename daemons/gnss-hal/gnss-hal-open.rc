@@ -1,0 +1,8 @@
+# Clean-room GNSS HAL: android.hardware.gnss V7 (IGnss/default) over QMI
+# LOC on QRTR. Needs no capabilities: QRTR sockets are open to any user
+# (SELinux class qipcrtr_socket), and the framework holds the wakelock
+# around each report (gnssAcquireWakelockCb).
+service vendor.gnss-hal-open /vendor/bin/hw/gnss-hal-open
+    class hal
+    user gps
+    group gps
