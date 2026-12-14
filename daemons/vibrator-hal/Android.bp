@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room vibrator AIDL HAL (android.hardware.vibrator V4,
+// IVibrator/default) over a Linux force-feedback input device. Nothing is
+// installed unless a product lists "vibrator-hal-open" in
+// PRODUCT_PACKAGES; then the binary brings its init service and its VINTF
+// manifest fragment. See README.md.
+
+rust_defaults {
+    name: "vibrator_hal_open_defaults",
+    crate_name: "vibrator_hal_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: ["liblibc"],
+}
+
+rust_binary {
+    name: "vibrator-hal-open",
+    defaults: ["vibrator_hal_open_defaults"],
+    vendor: true,
+    relative_install_path: "hw",
+    rustlibs: [
+        "libbinder_rs",
+        "android.hardware.vibrator-V4-rust",
+    ],
+    shared_libs: ["liblog"],
+    init_rc: ["vibrator-hal-open.rc"],
+    vintf_fragments: ["vibrator-hal-open.xml"],
+}
+
+// The host tests cover src/vib.rs and the device probing in
+// src/evdev.rs against a fake force-feedback device; the binder glue
+// (src/hal.rs, Android only) isn't compiled for the host.
+rust_test_host {
+    name: "vibrator-hal-open_test",
+    defaults: ["vibrator_hal_open_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}

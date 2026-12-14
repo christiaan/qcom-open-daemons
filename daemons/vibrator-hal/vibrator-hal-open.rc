@@ -1,0 +1,9 @@
+# Clean-room vibrator HAL: android.hardware.vibrator V4 (IVibrator/default)
+# over the kernel's FF_RUMBLE input device ("aw8695-haptics" on doha).
+# Needs only read/write on /dev/input/event* (SELinux: hal_vibrator_default
+# + input_device chr_file rw); no capabilities. The input node's DAC mode
+# is set by ueventd (see README.md).
+service vendor.vibrator-hal-open /vendor/bin/hw/vibrator-hal-open
+    class hal
+    user system
+    group system input
