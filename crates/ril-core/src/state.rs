@@ -36,6 +36,10 @@ pub enum Event {
     /// [`PlmnNameRequest::numeric`]; `None` if the request failed or the
     /// response had no TLV 0x10.
     PlmnName(String, Option<nas::PlmnName>),
+    /// NAS Network Reject indication: its cause becomes the
+    /// `reasonForDenial` of the domains it names until the next
+    /// registration. Ignored while the radio isn't on.
+    NetworkReject(nas::NetworkReject),
     /// The modem's QMI services left (QRTR `DEL_SERVER`, a modem restart).
     /// The service reconnects and replays the start-up queries
     /// ([`crate::startup`]) when they come back.
@@ -61,6 +65,9 @@ impl Event {
             }
             (service::NAS, nas::msg::SIGNAL_INFO) => {
                 Some(Event::SignalInfo(nas::SignalInfo::parse(m)?))
+            }
+            (service::NAS, nas::msg::NETWORK_REJECT) => {
+                Some(Event::NetworkReject(nas::NetworkReject::parse(m)?))
             }
             (service::NAS, nas::msg::OPERATOR_NAME) => {
                 Some(Event::OperatorName(nas::OperatorName::parse(m)?))
@@ -145,6 +152,8 @@ pub struct RilState {
     plmn_names: Option<(String, NetworkNames)>,
     /// The PLMN (numeric) a Get PLMN Name was last handed out for.
     plmn_name_asked: Option<String>,
+    /// The last network reject since the last registration.
+    reject: Option<nas::NetworkReject>,
 }
 
 impl RilState {
@@ -161,6 +170,7 @@ impl RilState {
             spn: None,
             plmn_names: None,
             plmn_name_asked: None,
+            reject: None,
         }
     }
 
@@ -206,13 +216,20 @@ impl RilState {
                     Some(prev) => network::merge_serving_system(&prev, ss),
                     None => ss,
                 };
+                if ss.registration.state == nas::registration_state::REGISTERED {
+                    self.reject = None;
+                }
                 self.serving_system = Some(ss);
                 self.refresh_registration();
             }
             Event::SignalInfo(si) if self.radio == RadioState::On => {
                 self.signal = network::signal_strength(&si)
             }
-            Event::ServingSystem(_) | Event::SignalInfo(_) => {}
+            Event::NetworkReject(r) if self.radio == RadioState::On => {
+                self.reject = Some(r);
+                self.refresh_registration();
+            }
+            Event::ServingSystem(_) | Event::SignalInfo(_) | Event::NetworkReject(_) => {}
             Event::OperatorName(on) => {
                 // Only while a card is in: a late answer about a removed
                 // card would name the wrong operator.
@@ -271,6 +288,9 @@ impl RilState {
             return;
         };
         self.registration = network::registration(ss, self.config.emergency_calls);
+        if let Some(r) = &self.reject {
+            network::fill_reject_cause(&mut self.registration, r);
+        }
         let Some(numeric) = self
             .registration
             .operator
@@ -313,6 +333,7 @@ impl RilState {
         // what NAS said before is stale.
         if new != RadioState::On {
             self.serving_system = None;
+            self.reject = None;
             self.registration = Registration::default();
             self.signal = SignalStrength::default();
         }
@@ -375,6 +396,11 @@ impl RilState {
     /// The SIM's service provider name, as the modem reported it.
     pub fn service_provider_name(&self) -> Option<&str> {
         self.spn.as_deref()
+    }
+
+    /// The last network reject since the last registration.
+    pub fn last_reject(&self) -> Option<&nas::NetworkReject> {
+        self.reject.as_ref()
     }
 
     /// `getVoiceRegistrationState`.
@@ -716,7 +742,7 @@ mod tests {
             &[radio_interface::LTE],
             None,
             &[],
-            Some((204, 16, "")),
+            Some((204, 99, "")),
             Some(service_status::LIMITED),
         );
         for (em, want) in [
@@ -731,6 +757,59 @@ mod tests {
             s.apply(event(service::NAS, &limited));
             assert_eq!(s.voice_registration().reg_state, want);
         }
+    }
+
+    #[test]
+    fn network_reject_fills_reason_for_denial() {
+        let searching = serving_system_msg(
+            true,
+            registration_state::SEARCHING,
+            0,
+            0,
+            &[radio_interface::LTE],
+            None,
+            &[],
+            Some((204, 8, "")),
+            Some(service_status::LIMITED),
+        );
+        // LTE, PS, cause 15.
+        let reject = ind(
+            nas::msg::NETWORK_REJECT,
+            &[0x01, 1, 0, 0x08, 0x02, 1, 0, 0x02, 0x03, 1, 0, 0x0f],
+        );
+        let mut s = RilState::new(Config::default());
+        // Radio off: dropped.
+        assert_eq!(s.apply(event(service::NAS, &reject)), vec![]);
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::NAS, &lte_registered()));
+        s.apply(event(service::NAS, &searching));
+        assert_eq!(s.data_registration().reason_for_denial, 0);
+        assert_eq!(
+            s.apply(event(service::NAS, &reject)),
+            vec![NetworkStateChanged]
+        );
+        assert_eq!(s.last_reject().map(|r| r.cause), Some(15));
+        // On LTE the voice state is the PS domain's.
+        assert_eq!(s.voice_registration().reason_for_denial, 15);
+        assert_eq!(s.data_registration().reason_for_denial, 15);
+        // Kept through later not-registered serving systems.
+        s.apply(event(service::NAS, &searching));
+        assert_eq!(s.data_registration().reason_for_denial, 15);
+        // Cleared by a registration.
+        s.apply(event(service::NAS, &lte_registered()));
+        assert_eq!(s.data_registration().reason_for_denial, 0);
+        assert_eq!(s.last_reject(), None);
+        s.apply(event(service::NAS, &searching));
+        assert_eq!(s.voice_registration().reason_for_denial, 0);
+
+        // A CS reject on GSM doesn't touch the data state.
+        let cs = ind(
+            nas::msg::NETWORK_REJECT,
+            &[0x01, 1, 0, 0x04, 0x02, 1, 0, 0x01, 0x03, 1, 0, 0x0c],
+        );
+        s.apply(event(service::NAS, &cs));
+        assert_eq!(s.voice_registration().reason_for_denial, 12);
+        assert_eq!(s.data_registration().reason_for_denial, 0);
     }
 
     fn lte_on(plmn: (u16, u16, &str), roam: u8) -> Message {
@@ -777,13 +856,13 @@ mod tests {
 
         // No name: ask the modem, once.
         assert_eq!(
-            s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF))),
+            s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF))),
             vec![NetworkStateChanged]
         );
         assert_eq!(s.operator().unwrap().alpha_long, "");
         let req = s.take_plmn_name_request().unwrap();
-        assert_eq!((req.mcc, req.mnc, req.numeric.as_str()), (204, 16, "20416"));
-        assert_eq!(req.payload()[..7], [0x01, 4, 0, 204, 0, 16, 0]);
+        assert_eq!((req.mcc, req.mnc, req.numeric.as_str()), (204, 99, "20499"));
+        assert_eq!(req.payload()[..7], [0x01, 4, 0, 204, 0, 99, 0]);
         assert_eq!(s.take_plmn_name_request(), None);
         // An answer for another PLMN is dropped.
         assert_eq!(
@@ -805,7 +884,7 @@ mod tests {
         assert_eq!(f.operator_names.alpha_long, "Network");
         // The next serving system indication keeps the names.
         assert_eq!(
-            s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF))),
+            s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF))),
             vec![]
         );
 
@@ -849,8 +928,8 @@ mod tests {
         s.apply(event(service::NAS, &operator_name_ind(b"Old")));
         assert_eq!(s.service_provider_name(), None);
         s.apply(event(service::UIM, &usim(app_state::READY)));
-        s.apply(event(service::NAS, &lte_on((204, 16, ""), roaming::OFF)));
+        s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF)));
         assert_eq!(s.operator().unwrap().alpha_long, "");
-        assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20416");
+        assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20499");
     }
 }

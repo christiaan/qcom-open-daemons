@@ -240,6 +240,42 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
 /// The wait between Get Operating Mode polls while the mode is transient.
 const MODE_POLL: Duration = Duration::from_secs(1);
 
+/// The usage setting to set at attach from the value of the property
+/// `persist.vendor.radio.open.usage` (`""` when unset): `data` (the
+/// default) or `voice`; `modem` leaves the modem's own setting.
+///
+/// Data-centric is the default because this HAL has no IMS voice: a
+/// voice-centric UE that gets no voice on LTE disables E-UTRA (3GPP TS
+/// 24.301 section 4.3, TS 23.221 section 7.2a), which is how LTE
+/// registration was lost after ~16 s on doha_android#222.
+pub fn usage_at_attach(property: &str) -> Option<u32> {
+    match property.trim() {
+        "voice" => Some(nas::usage::VOICE_CENTRIC),
+        "modem" => None,
+        "" | "data" => Some(nas::usage::DATA_CENTRIC),
+        other => {
+            warn!("persist.vendor.radio.open.usage={other:?} unknown; using data");
+            Some(nas::usage::DATA_CENTRIC)
+        }
+    }
+}
+
+/// Logs a Get System Selection Preference answer: what decides which
+/// radio technologies the modem uses (#222). No user data in it.
+fn log_selection(when: &str, p: &nas::SystemSelectionPreference) {
+    info!(
+        "selection preference {when}: modes {}, disabled {}, usage {}, voice domain {}, \
+         service domain {}, network selection {}",
+        p.mode_preference.map_or("?".into(), nas::rat_mode::names),
+        p.disabled_modes.map_or("?".into(), nas::rat_mode::names),
+        p.usage.map_or("?", nas::usage::name),
+        p.voice_domain.map_or("?", nas::voice_domain::name),
+        p.service_domain.map_or("?".into(), |v| v.to_string()),
+        p.network_selection
+            .map_or("?", |v| if v == 0 { "automatic" } else { "manual" }),
+    );
+}
+
 /// A pending retry of Set Operating Mode online.
 #[derive(Debug, Clone, Copy)]
 struct PowerRetry {
@@ -342,6 +378,12 @@ pub struct Radio<T: Transport, C: Callbacks> {
     /// The last `setGsmBroadcastConfig`/`Activation`, for
     /// `getGsmBroadcastConfig` when the modem doesn't answer it.
     broadcast: (bool, Vec<wms::BroadcastChannel>),
+    /// The usage setting to set at each attach ([`usage_at_attach`]).
+    usage_at_attach: Option<u32>,
+    /// The last system selection preference and LTE system info logged,
+    /// to log only changes.
+    selection: Option<nas::SystemSelectionPreference>,
+    lte_info: Option<nas::LteSystemInfo>,
     cb: C,
 }
 
@@ -362,8 +404,17 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             sms_route: SmsRoute::Unknown,
             pending_ack: None,
             broadcast: (false, Vec::new()),
+            usage_at_attach: None,
+            selection: None,
+            lte_info: None,
             cb,
         }
+    }
+
+    /// The usage setting [`Radio::attach`] sets (until the modem
+    /// restarts); `None` leaves the modem's.
+    pub fn set_usage_at_attach(&mut self, usage: Option<u32>) {
+        self.usage_at_attach = usage;
     }
 
     /// The model the getters answer from.
@@ -420,6 +471,13 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             "NAS Config Signal Info",
             c.nas.config_signal_info(&self.thresholds, TIMEOUT),
         );
+        if let Some(u) = self.usage_at_attach {
+            match c.nas.set_usage(u, TIMEOUT) {
+                Ok(()) => info!("usage setting {} until power cycle", nas::usage::name(u)),
+                Err(e) => warn!("NAS Set System Selection Preference (usage {u}): {e}"),
+            }
+        }
+
         match c.dms.revision(TIMEOUT) {
             Ok(r) => {
                 info!("modem firmware {r}");
@@ -447,6 +505,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             self.apply(e);
         }
         self.setup_wms();
+        self.selection = None;
+        self.lte_info = None;
+        self.log_nas_diagnostics("at attach");
         self.drain();
     }
 
@@ -567,6 +628,22 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     self.mode = None;
                     self.provision_sent = false;
                 }
+                Event::NetworkReject(r) => {
+                    info!(
+                        "network reject: rat {} domain {} cause {} ({}){}",
+                        nas::radio_interface::name(r.radio_interface),
+                        nas::service_domain::name(r.domain),
+                        r.cause,
+                        nas::reject_cause::name(r.cause),
+                        r.plmn
+                            .map(|(mcc, mnc, three)| if three {
+                                format!(", plmn {mcc:03}{mnc:03}")
+                            } else {
+                                format!(", plmn {mcc:03}{mnc:02}")
+                            })
+                            .unwrap_or_default()
+                    );
+                }
                 Event::OperatingMode(m) => {
                     if self.mode != Some(*m) {
                         info!("operating mode {} ({m})", dms::operating_mode::name(*m));
@@ -584,6 +661,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 match n {
                     Notification::RadioStateChanged(RadioState::On) => {
                         queue.extend(self.query_nas());
+                    }
+                    Notification::NetworkStateChanged => {
+                        self.log_nas_diagnostics("after registration change");
                     }
                     Notification::SimStatusChanged => {
                         let ready = self.subscription_ready();
@@ -699,6 +779,53 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 self.cb.network_state_changed();
             }
             Notification::CurrentSignalStrength(s) => self.cb.current_signal_strength(s),
+        }
+    }
+
+    /// Asks for the system selection preference and the LTE system info
+    /// and logs each that changed since it was last logged: the mode and
+    /// usage settings, disabled modes, and the reject the modem keeps for
+    /// the LTE cell (#222). Indications that arrive meanwhile stay queued
+    /// for the caller's drain.
+    fn log_nas_diagnostics(&mut self, when: &str) {
+        let Some(c) = self.clients.as_mut() else {
+            return;
+        };
+        match c.nas.system_selection_preference(TIMEOUT) {
+            Ok(p) if self.selection != Some(p) => {
+                log_selection(when, &p);
+                self.selection = Some(p);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("NAS Get System Selection Preference: {e}"),
+        }
+        match c.nas.lte_system_info(TIMEOUT) {
+            Ok(i) if self.lte_info != Some(i) => {
+                let st = |v: Option<(u8, u8)>| {
+                    v.map_or("?".into(), |(s, t)| {
+                        format!(
+                            "{} (true {})",
+                            nas::service_status::name(s),
+                            nas::service_status::name(t)
+                        )
+                    })
+                };
+                let b = |v: Option<bool>| v.map_or("?", |v| if v { "yes" } else { "no" });
+                info!(
+                    "LTE system info {when}: service {}, reject {}, LTE voice {}, IMS voice {}",
+                    st(i.service_status),
+                    i.reject.map_or("none".into(), |(d, c)| format!(
+                        "domain {} cause {c} ({})",
+                        nas::service_domain::name(d),
+                        nas::reject_cause::name(c)
+                    )),
+                    b(i.lte_voice),
+                    b(i.ims_voice),
+                );
+                self.lte_info = Some(i);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("NAS Get System Info: {e}"),
         }
     }
 
@@ -1212,6 +1339,59 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             Ok(()) => error::NONE,
             Err(e) => {
                 warn!("NAS Config Signal Info: {e}");
+                radio_error_of(&e)
+            }
+        }
+    }
+
+    /// `getUsageSetting`: the usage preference from NAS Get System
+    /// Selection Preference, as AIDL `UsageSetting` (the same values).
+    /// A modem that reports none or unknown answers `INTERNAL_ERR`, which
+    /// Android takes as a passing failure (not `REQUEST_NOT_SUPPORTED`).
+    pub fn usage_setting(&mut self) -> Result<i32, i32> {
+        let c = self.clients()?;
+        let r = c.nas.system_selection_preference(TIMEOUT);
+        self.drain();
+        match r {
+            Ok(p) => match p.usage {
+                Some(u @ (nas::usage::VOICE_CENTRIC | nas::usage::DATA_CENTRIC)) => Ok(u as i32),
+                u => {
+                    warn!("NAS Get System Selection Preference: usage {u:?}");
+                    Err(error::INTERNAL_ERR)
+                }
+            },
+            Err(e) => {
+                warn!("NAS Get System Selection Preference: {e}");
+                Err(radio_error_of(&e))
+            }
+        }
+    }
+
+    /// `setUsageSetting`: NAS Set System Selection Preference with the
+    /// usage preference only, until the modem restarts (`nas::usage_request`:
+    /// no NV write). AIDL `UsageSetting` values are QMI's.
+    pub fn set_usage_setting(&mut self, usage: i32) -> i32 {
+        let u = match usage {
+            1 => nas::usage::VOICE_CENTRIC,
+            2 => nas::usage::DATA_CENTRIC,
+            _ => return error::INVALID_ARGUMENTS,
+        };
+        let c = match self.clients() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let r = c.nas.set_usage(u, TIMEOUT);
+        self.drain();
+        match r {
+            Ok(()) => {
+                info!(
+                    "usage setting {} until power cycle (Android)",
+                    nas::usage::name(u)
+                );
+                error::NONE
+            }
+            Err(e) => {
+                warn!("NAS Set System Selection Preference (usage {u}): {e}");
                 radio_error_of(&e)
             }
         }
@@ -2516,5 +2696,184 @@ mod tests {
         assert_eq!(r.set_gsm_broadcast_activation(true), error::NONE);
         assert!(m.wms.sent_ids().contains(&wms::msg::SET_BROADCAST_CONFIG));
         assert_eq!(r.gsm_broadcast_config(), cfg);
+    }
+
+    /// Get System Selection Preference TLVs: GSM/UMTS/LTE, `usage`, CS
+    /// preferred, `disabled` modes.
+    fn selection_tlvs(usage: u32, disabled: u16) -> Vec<u8> {
+        let mut v = vec![0x11, 2, 0, 0x1c, 0x00, 0x20, 4, 0, 2, 0, 0, 0];
+        v.extend_from_slice(&[0x1f, 4, 0]);
+        v.extend_from_slice(&usage.to_le_bytes());
+        v.extend_from_slice(&[0x22, 2, 0]);
+        v.extend_from_slice(&disabled.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn network_reject_logged_and_reported() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 0]));
+        m.uim
+            .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+        m.nas.reply(nas::msg::SERVING_SYSTEM, ok(&lte_home_tlvs()));
+        m.nas.reply(
+            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            ok(&selection_tlvs(nas::usage::VOICE_CENTRIC, 0)),
+        );
+        let mut r = m.radio();
+        assert_eq!(r.state().data_registration().reg_state, RegState::RegHome);
+        let log = crate::log::take_captured();
+        assert!(
+            log.iter().any(|l| l.contains(
+                "selection preference at attach: modes gsm|umts|lte, disabled none, \
+                 usage voice-centric, voice domain cs-preferred"
+            )),
+            "{log:#?}"
+        );
+        // No usage setting asked for: none sent.
+        assert!(m
+            .nas
+            .payloads(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE)
+            .is_empty());
+
+        // The modem disables LTE and the network rejects: LTE, PS,
+        // cause 15, PLMN 204/08; then limited service, searching.
+        m.nas.reply(
+            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            ok(&selection_tlvs(
+                nas::usage::VOICE_CENTRIC,
+                nas::rat_mode::LTE,
+            )),
+        );
+        m.nas.indicate(
+            nas::msg::NETWORK_REJECT,
+            &[
+                0x01, 1, 0, 0x08, 0x02, 1, 0, 0x02, 0x03, 1, 0, 0x0f, //
+                0x10, 5, 0, 0xcc, 0, 0x08, 0, 0,
+            ],
+        );
+        m.nas.indicate(
+            nas::msg::SERVING_SYSTEM,
+            &[0x01, 6, 0, 2, 2, 2, 2, 1, 8, 0x22, 5, 0, 1, 2, 0, 0, 0],
+        );
+        r.callbacks().clear();
+        // One datagram per readable socket, as the service loop polls.
+        r.process(Svc::Nas);
+        r.process(Svc::Nas);
+        let v = r.state().voice_registration();
+        let d = r.state().data_registration();
+        assert_eq!(d.reg_state, RegState::NotRegMtSearchingOp);
+        assert_eq!((v.reason_for_denial, d.reason_for_denial), (15, 15));
+        assert!(r.callbacks().log().contains(&Cb::Network));
+        let log = crate::log::take_captured();
+        assert!(
+            log.iter().any(|l| l
+                == "Info: network reject: rat lte domain ps cause 15 \
+                    (no suitable cells in tracking/location area), plmn 20408"),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains(
+                "selection preference after registration change: modes gsm|umts|lte, \
+                 disabled lte"
+            )),
+            "{log:#?}"
+        );
+        // Unchanged since: not logged again.
+        m.nas.indicate(
+            nas::msg::SERVING_SYSTEM,
+            &[0x01, 6, 0, 2, 2, 2, 2, 1, 8, 0x22, 5, 0, 1, 1, 0, 0, 0],
+        );
+        r.process(Svc::Nas);
+        let log = crate::log::take_captured();
+        assert!(
+            !log.iter().any(|l| l.contains("selection preference")),
+            "{log:#?}"
+        );
+        // No IMSI, IMEI or cell location in any of it.
+        assert!(!log.iter().any(|l| l.contains("4660")));
+    }
+
+    #[test]
+    fn usage_setting_at_attach() {
+        assert_eq!(usage_at_attach(""), Some(nas::usage::DATA_CENTRIC));
+        assert_eq!(usage_at_attach("data"), Some(nas::usage::DATA_CENTRIC));
+        assert_eq!(usage_at_attach("voice"), Some(nas::usage::VOICE_CENTRIC));
+        assert_eq!(usage_at_attach("modem"), None);
+        assert_eq!(usage_at_attach("bogus"), Some(nas::usage::DATA_CENTRIC));
+
+        let m = Modem::new();
+        m.no_sim_online();
+        m.nas
+            .reply(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE, ok(&[]));
+        let mut r = Radio::new(Config::default(), Recorder::default());
+        r.set_usage_at_attach(usage_at_attach(""));
+        r.attach(m.clients());
+        // Data-centric, change duration power cycle (TLV 0x17 = 0: no NV
+        // write), nothing else.
+        assert_eq!(
+            m.nas.payloads(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE),
+            vec![vec![0x17, 1, 0, 0x00, 0x21, 4, 0, 2, 0, 0, 0]]
+        );
+        // Sent again after a modem restart.
+        r.detach();
+        r.attach(m.clients());
+        assert_eq!(
+            m.nas
+                .payloads(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE)
+                .len(),
+            2
+        );
+        // A modem that refuses it: logged, start-up goes on.
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = Radio::new(Config::default(), Recorder::default());
+        r.set_usage_at_attach(Some(nas::usage::DATA_CENTRIC));
+        r.attach(m.clients());
+        assert_eq!(r.state().radio_state(), RadioState::On);
+    }
+
+    #[test]
+    fn get_and_set_usage_setting() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        // Not answered: NOT_SUPPORTED from the modem.
+        assert_eq!(r.usage_setting(), Err(error::MODEM_ERR));
+        m.nas.reply(
+            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            ok(&selection_tlvs(nas::usage::DATA_CENTRIC, 0)),
+        );
+        assert_eq!(r.usage_setting(), Ok(2));
+        m.nas.reply(
+            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            ok(&selection_tlvs(nas::usage::VOICE_CENTRIC, 0)),
+        );
+        assert_eq!(r.usage_setting(), Ok(1));
+        m.nas.reply(
+            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            ok(&selection_tlvs(nas::usage::UNKNOWN, 0)),
+        );
+        assert_eq!(r.usage_setting(), Err(error::INTERNAL_ERR));
+        m.nas
+            .reply(nas::msg::GET_SYSTEM_SELECTION_PREFERENCE, ok(&[]));
+        assert_eq!(r.usage_setting(), Err(error::INTERNAL_ERR));
+
+        assert_eq!(r.set_usage_setting(0), error::INVALID_ARGUMENTS);
+        assert_eq!(r.set_usage_setting(1), error::MODEM_ERR);
+        m.nas
+            .reply(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE, ok(&[]));
+        assert_eq!(r.set_usage_setting(2), error::NONE);
+        assert_eq!(
+            m.nas.payloads(nas::msg::SET_SYSTEM_SELECTION_PREFERENCE),
+            vec![
+                nas::usage_request(nas::usage::VOICE_CENTRIC),
+                vec![0x17, 1, 0, 0x00, 0x21, 4, 0, 2, 0, 0, 0],
+            ]
+        );
+        r.detach();
+        assert_eq!(r.usage_setting(), Err(error::RADIO_NOT_AVAILABLE));
+        assert_eq!(r.set_usage_setting(2), error::RADIO_NOT_AVAILABLE);
     }
 }

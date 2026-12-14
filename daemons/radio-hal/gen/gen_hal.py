@@ -55,7 +55,7 @@ HANDWRITTEN = {
         "setResponseFunctions", "getVoiceRegistrationState", "getDataRegistrationState",
         "getOperator", "getSignalStrength", "setSignalStrengthReportingCriteria",
         "getVoiceRadioTechnology", "getNetworkSelectionMode",
-        "getAllowedNetworkTypesBitmap",
+        "getAllowedNetworkTypesBitmap", "getUsageSetting", "setUsageSetting",
     },
     "IRadioData": {"setResponseFunctions"},
     "IRadioMessaging": {

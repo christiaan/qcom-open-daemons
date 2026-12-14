@@ -14,7 +14,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 | `IRadioConfig/default` | `getSimSlotsStatus` (card state, ICCID), `getPhoneCapability` (1 modem, 1 data, 1 voice), `getNumOfLiveModems` 1, `getHalDeviceCapabilities` (full set); `simSlotsStatusChanged` |
 | `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
 | `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
-| `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`; `networkStateChanged`, `currentSignalStrength` |
+| `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
 | `IRadioData/slot1` | stub: **`setupDataCall` always fails** (`REQUEST_NOT_SUPPORTED`), `getDataCallList` is empty. Mobile data is off by construction until M9d. |
 | `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioVoice/slot1` | stub; `getCurrentCalls` is empty (Android polls it). No emergency calls. |
@@ -28,6 +28,27 @@ need nothing from the modem (`setIndicationFilter`, `setCellInfoListRate`,
 `setLocationUpdates`, `enableModem`, `sendDeviceState`, ...) and for
 empty lists (cell info, hardware config). Nothing is left unanswered, so
 no request of Android's waits for a timeout.
+
+## Registration diagnostics and usage setting (doha_android#222)
+
+NAS Network Reject indications are registered; each is logged (RAT,
+domain, 3GPP cause, PLMN) and its cause is the `reasonForDenial` of the
+not-registered voice/data states until the next registration. At attach
+and after each registration change the HAL also reads Get System
+Selection Preference (mode preference, disabled modes, usage, voice
+domain) and the LTE part of Get System Info (service status, the
+modem's LTE reject info, LTE/IMS voice support) and logs whichever
+changed.
+
+At attach the HAL sets the usage setting with Set System Selection
+Preference, change duration "power cycle" (no NV write), from the
+property `persist.vendor.radio.open.usage`: `data` (the default, also
+when unset), `voice`, or `modem` (send nothing). Data-centric because
+there is no IMS voice: a voice-centric UE without voice on LTE disables
+E-UTRA (TS 24.301 section 4.3). Android sets its own value later through
+`setUsageSetting` (`config_default_cellular_usage_setting`, 1 =
+voice-centric in AOSP), so a product without IMS also needs that
+overlaid to 2.
 
 ## SMS (#228)
 
@@ -127,7 +148,9 @@ the service hasn't been built by Soong or run yet.
    services, labelled `hal_radio_service`), `init_daemon_domain` with a
    `vendor_file_type` exec label for `/vendor/bin/hw/radio-hal-open`, and
    `create_socket_perms_no_ioctl` on its own `qipcrtr_socket`.
-5. Nothing else from the product: no properties, no config file. Logcat:
+5. Optional: `persist.vendor.radio.open.usage` (see above) and the
+   framework overlay `config_default_cellular_usage_setting` = 2. No
+   config file. Logcat:
    `logcat -s radio-hal-open`.
 
 ## Open points

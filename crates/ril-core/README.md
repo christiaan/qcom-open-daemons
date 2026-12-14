@@ -47,7 +47,10 @@ Mapping choices worth knowing:
   `Config::emergency_calls` (off until `IRadioVoice` can dial).
   The RAT is the newest radio interface listed, refined by the data
   capabilities (EDGE, HSPA, HSPA+). Registration reject causes aren't in
-  the serving system messages: `reasonForDenial` is always `NONE`.
+  the serving system messages: `reasonForDenial` comes from the last NAS
+  Network Reject indication (3GPP cause), on the not-registered states of
+  the domain it names (PS also on the voice state on LTE/NR), until the
+  next registration.
 - Signal: ASU from RSSI, RSRP/RSRQ negated and clamped to the AIDL ranges,
   SNR in 0.1 dB passed through, WCDMA Ec/Io to the 27.007 Ec/No index;
   everything not reported is `VALUE_UNAVAILABLE`.

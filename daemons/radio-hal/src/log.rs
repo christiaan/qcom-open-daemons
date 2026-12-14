@@ -33,9 +33,23 @@ pub fn write(level: Level, msg: &str) {
 
 #[cfg(not(target_os = "android"))]
 pub fn write(level: Level, msg: &str) {
-    // Unit tests run the start-up sequence many times; keep them quiet.
+    // Unit tests run the start-up sequence many times; keep them quiet,
+    // but keep what was logged for the test to look at.
     if cfg!(test) {
+        #[cfg(test)]
+        CAPTURED.with(|c| c.borrow_mut().push(format!("{level:?}: {msg}")));
         return;
     }
     eprintln!("radio-hal-open {level:?}: {msg}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines this test's thread logged so far (and forgets them).
+#[cfg(test)]
+pub fn take_captured() -> Vec<String> {
+    CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }

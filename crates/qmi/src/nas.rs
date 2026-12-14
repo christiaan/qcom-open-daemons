@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! QMI NAS (Network Access Service, 0x03): registration (serving system),
-//! signal strength, operator names and their indications.
+//! signal strength, operator names and their indications, network
+//! rejects, the system selection preference (mode, usage setting) and the
+//! LTE part of Get System Info.
 //!
 //! Message and TLV ids from libqmi's `data/qmi-service-nas.json`; enum
 //! values from libqmi's published API documentation. The Serving System
@@ -29,6 +31,13 @@ pub mod msg {
     pub const CONFIG_SIGNAL_INFO: u16 = 0x0050;
     /// Indication.
     pub const SIGNAL_INFO: u16 = 0x0051;
+    pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
+    pub const GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
+    pub const GET_SYSTEM_INFO: u16 = 0x004d;
+    /// Indication (not registered: see [`super::IndicationRegistration`]).
+    pub const SYSTEM_INFO: u16 = 0x004e;
+    /// Indication, after Register Indications TLV 0x21.
+    pub const NETWORK_REJECT: u16 = 0x0068;
 }
 
 /// `QmiNasRegistrationState`.
@@ -127,6 +136,271 @@ pub mod roaming {
     pub const OFF: u8 = 1;
 }
 
+/// `QmiNasNetworkServiceDomain`.
+pub mod service_domain {
+    pub const NONE: u8 = 0;
+    pub const CS: u8 = 1;
+    pub const PS: u8 = 2;
+    pub const CS_PS: u8 = 3;
+    pub const CAMPED: u8 = 4;
+
+    pub fn name(v: u8) -> &'static str {
+        match v {
+            NONE => "none",
+            CS => "cs",
+            PS => "ps",
+            CS_PS => "cs-ps",
+            CAMPED => "camped",
+            _ => "?",
+        }
+    }
+}
+
+/// `QmiNasRatModePreference` bits (Mode Preference, Disabled Modes).
+pub mod rat_mode {
+    pub const CDMA_1X: u16 = 1 << 0;
+    pub const CDMA_1XEVDO: u16 = 1 << 1;
+    pub const GSM: u16 = 1 << 2;
+    pub const UMTS: u16 = 1 << 3;
+    pub const LTE: u16 = 1 << 4;
+    pub const TD_SCDMA: u16 = 1 << 5;
+    pub const NR5G: u16 = 1 << 6;
+
+    /// `gsm|umts|lte`, `none` for 0; unknown bits as hex.
+    pub fn names(v: u16) -> String {
+        const BITS: [(u16, &str); 7] = [
+            (CDMA_1X, "cdma-1x"),
+            (CDMA_1XEVDO, "cdma-1xevdo"),
+            (GSM, "gsm"),
+            (UMTS, "umts"),
+            (LTE, "lte"),
+            (TD_SCDMA, "td-scdma"),
+            (NR5G, "5gnr"),
+        ];
+        let mut out: Vec<String> = BITS
+            .iter()
+            .filter(|(b, _)| v & b != 0)
+            .map(|(_, n)| n.to_string())
+            .collect();
+        let rest = v & !BITS.iter().fold(0, |a, (b, _)| a | b);
+        if rest != 0 {
+            out.push(format!("{rest:#x}"));
+        }
+        if out.is_empty() {
+            "none".into()
+        } else {
+            out.join("|")
+        }
+    }
+}
+
+/// `QmiNasUsagePreference`: the UE usage setting of 3GPP TS 24.301
+/// section 4.3 (the same values as AIDL `UsageSetting`).
+pub mod usage {
+    pub const UNKNOWN: u32 = 0;
+    pub const VOICE_CENTRIC: u32 = 1;
+    pub const DATA_CENTRIC: u32 = 2;
+
+    pub fn name(v: u32) -> &'static str {
+        match v {
+            VOICE_CENTRIC => "voice-centric",
+            DATA_CENTRIC => "data-centric",
+            _ => "unknown",
+        }
+    }
+}
+
+/// `QmiNasVoiceDomainPreference`.
+pub mod voice_domain {
+    pub fn name(v: u32) -> &'static str {
+        match v {
+            0 => "cs-only",
+            1 => "ps-only",
+            2 => "cs-preferred",
+            3 => "ps-preferred",
+            _ => "?",
+        }
+    }
+}
+
+/// `QmiNasChangeDuration` (Set System Selection Preference TLV 0x17).
+pub mod change_duration {
+    /// Until the modem restarts: nothing is written to its NV.
+    pub const POWER_CYCLE: u8 = 0x00;
+    pub const PERMANENT: u8 = 0x01;
+}
+
+/// Mobility management reject causes (`QmiNasRejectCause`: the cause
+/// values of 3GPP TS 24.008 annex G and TS 24.301 annex A, which share
+/// their numbering and are what AIDL `RegistrationFailCause` holds).
+pub mod reject_cause {
+    /// The TS 24.301 (EMM) name, else TS 24.008's; `"?"` if unlisted.
+    pub fn name(v: u8) -> &'static str {
+        match v {
+            2 => "IMSI unknown in HSS/HLR",
+            3 => "illegal UE",
+            4 => "IMSI unknown in VLR",
+            5 => "IMEI not accepted",
+            6 => "illegal ME",
+            7 => "EPS/GPRS services not allowed",
+            8 => "EPS and non-EPS services not allowed",
+            9 => "UE identity cannot be derived by the network",
+            10 => "implicitly detached",
+            11 => "PLMN not allowed",
+            12 => "tracking/location area not allowed",
+            13 => "roaming not allowed in this area",
+            14 => "EPS/GPRS services not allowed in this PLMN",
+            15 => "no suitable cells in tracking/location area",
+            16 => "MSC temporarily not reachable",
+            17 => "network failure",
+            18 => "CS domain not available",
+            19 => "ESM failure",
+            20 => "MAC failure",
+            21 => "synch failure",
+            22 => "congestion",
+            23 => "UE security capabilities mismatch",
+            24 => "security mode rejected, unspecified",
+            25 => "not authorized for this CSG",
+            26 => "non-EPS authentication unacceptable",
+            31 => "redirection to 5GCN required",
+            32 => "service option not supported",
+            33 => "requested service option not subscribed",
+            34 => "service option temporarily out of order",
+            35 => "requested service option not authorized",
+            38 => "call cannot be identified",
+            39 => "CS service temporarily not available",
+            40 => "no EPS bearer context activated",
+            42 => "severe network failure",
+            95..=101 => "protocol error",
+            111 => "protocol error, unspecified",
+            _ => "?",
+        }
+    }
+}
+
+/// Network Reject indication: the network refused a registration
+/// (attach, TAU, location/routing area update). The PLMN names the
+/// operator, not the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkReject {
+    /// TLV 0x01, [`radio_interface`].
+    pub radio_interface: i8,
+    /// TLV 0x02, [`service_domain`].
+    pub domain: u8,
+    /// TLV 0x03, [`reject_cause`].
+    pub cause: u8,
+    /// TLV 0x10: (MCC, MNC, MNC has three digits).
+    pub plmn: Option<(u16, u16, bool)>,
+}
+
+impl NetworkReject {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        Ok(NetworkReject {
+            radio_interface: m.require(0x01)?,
+            domain: m.require(0x02)?,
+            cause: m.require(0x03)?,
+            plmn: m
+                .decode_tlv(0x10, |r| Ok((r.read()?, r.read()?, r.read()?)))
+                .ok()
+                .flatten(),
+        })
+    }
+}
+
+/// Get System Selection Preference response: the settings that decide
+/// which radio technologies the modem searches and how it treats a cell
+/// without voice service. Only the TLVs read here; each is `None` if
+/// absent or of another size than libqmi documents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemSelectionPreference {
+    /// TLV 0x11, [`rat_mode`] bits.
+    pub mode_preference: Option<u16>,
+    /// TLV 0x16, `QmiNasNetworkSelectionPreference`: 0 automatic, 1 manual.
+    pub network_selection: Option<u8>,
+    /// TLV 0x18, `QmiNasServiceDomainPreference`: 0 CS only, 1 PS only,
+    /// 2 CS+PS.
+    pub service_domain: Option<u32>,
+    /// TLV 0x1f, [`usage`].
+    pub usage: Option<u32>,
+    /// TLV 0x20, [`voice_domain`].
+    pub voice_domain: Option<u32>,
+    /// TLV 0x22, [`rat_mode`] bits the modem has disabled itself (as a
+    /// voice-centric UE does with E-UTRA when it finds no voice there,
+    /// TS 24.301 section 4.3).
+    pub disabled_modes: Option<u16>,
+}
+
+impl SystemSelectionPreference {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        fn opt<T>(r: Result<Option<T>, DecodeError>) -> Option<T> {
+            r.ok().flatten()
+        }
+        Ok(SystemSelectionPreference {
+            mode_preference: opt(m.get(0x11)),
+            network_selection: opt(m.get(0x16)),
+            service_domain: opt(m.get(0x18)),
+            usage: opt(m.get(0x1f)),
+            voice_domain: opt(m.get(0x20)),
+            disabled_modes: opt(m.get(0x22)),
+        })
+    }
+}
+
+/// Set System Selection Preference request that sets only the usage
+/// setting ([`usage`]), with change duration [`change_duration::POWER_CYCLE`]
+/// (TLV 0x17): the modem applies it until it restarts and doesn't write
+/// it to NV. No mode, band or roaming TLV, so those stay as they are.
+pub fn usage_request(usage: u32) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put(0x17, &change_duration::POWER_CYCLE);
+    w.put(0x21, &usage);
+    w.finish().expect("small fixed-size TLVs")
+}
+
+/// The LTE part of a Get System Info response (or System Info
+/// indication, same ids): service status and the registration reject the
+/// modem keeps for the LTE cell. Cell location is left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LteSystemInfo {
+    /// TLV 0x14: ([`service_status`], true service status).
+    pub service_status: Option<(u8, u8)>,
+    /// TLV 0x19 (LTE System Info v2), when its reject info is valid:
+    /// ([`service_domain`], [`reject_cause`]).
+    pub reject: Option<(u8, u8)>,
+    /// TLV 0x21: the network supports voice over LTE (IMS voice).
+    pub lte_voice: Option<bool>,
+    /// TLV 0x29: IMS voice over PS supported (network indication).
+    pub ims_voice: Option<bool>,
+}
+
+impl LteSystemInfo {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        fn opt<T>(r: Result<Option<T>, DecodeError>) -> Option<T> {
+            r.ok().flatten()
+        }
+        Ok(LteSystemInfo {
+            service_status: opt(m.decode_tlv(0x14, |r| {
+                let v = (r.read()?, r.read()?);
+                let _preferred_data_path: u8 = r.read()?;
+                Ok(v)
+            })),
+            reject: opt(m.decode_tlv(0x19, |r| {
+                // Domain, service capability, roaming, forbidden: each a
+                // valid flag and a byte; LAC (valid, u16), cell id (valid,
+                // u32); then the reject info. The rest (PLMN, TAC) isn't
+                // needed.
+                r.bytes(8 + 3 + 5)?;
+                let (valid, domain, cause): (bool, u8, u8) = (r.read()?, r.read()?, r.read()?);
+                r.rest();
+                Ok(valid.then_some((domain, cause)))
+            }))
+            .flatten(),
+            lte_voice: opt(m.get(0x21)),
+            ims_voice: opt(m.get(0x29)),
+        })
+    }
+}
+
 /// Register Indications request. `None` fields are left out (the modem
 /// keeps its setting).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -143,6 +417,9 @@ pub struct IndicationRegistration {
     pub signal_info: Option<bool>,
     /// TLV 0x1e.
     pub current_plmn_name: Option<bool>,
+    /// TLV 0x21: Network Reject indications ([`msg::NETWORK_REJECT`]):
+    /// (enable, suppress System Info indications).
+    pub network_reject: Option<(bool, bool)>,
 }
 
 impl IndicationRegistration {
@@ -159,6 +436,9 @@ impl IndicationRegistration {
             if let Some(v) = v {
                 w.put(t, &v);
             }
+        }
+        if let Some((enable, suppress)) = self.network_reject {
+            w.put(0x21, &[enable, suppress]);
         }
         w.finish().expect("small fixed-size TLVs")
     }
@@ -592,6 +872,31 @@ impl<T: Transport> Nas<T> {
         Ok(OperatorName::parse(&m)?)
     }
 
+    pub fn system_selection_preference(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<SystemSelectionPreference, Error> {
+        let m = self
+            .client
+            .call(msg::GET_SYSTEM_SELECTION_PREFERENCE, &[], timeout)?;
+        Ok(SystemSelectionPreference::parse(&m)?)
+    }
+
+    /// Sets the usage setting until the modem restarts ([`usage_request`]).
+    pub fn set_usage(&mut self, usage: u32, timeout: Duration) -> Result<(), Error> {
+        self.client.call(
+            msg::SET_SYSTEM_SELECTION_PREFERENCE,
+            &usage_request(usage),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn lte_system_info(&mut self, timeout: Duration) -> Result<LteSystemInfo, Error> {
+        let m = self.client.call(msg::GET_SYSTEM_INFO, &[], timeout)?;
+        Ok(LteSystemInfo::parse(&m)?)
+    }
+
     /// The modem's names for a PLMN (see [`plmn_name_request`]); `None`
     /// when it has none.
     pub fn plmn_name(
@@ -871,5 +1176,138 @@ mod tests {
         let mock = service(vec![(msg::GET_PLMN_NAME, vec![], vec![])]);
         let mut nas = Nas::new(Client::new(&mock, SERVER));
         assert_eq!(nas.plmn_name(1, 1, None, T).unwrap(), None);
+    }
+
+    #[test]
+    fn register_network_reject_bytes() {
+        let reg = IndicationRegistration {
+            network_reject: Some((true, false)),
+            ..Default::default()
+        };
+        assert_eq!(reg.encode(), [0x21, 2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn network_reject_indication() {
+        // LTE, PS, cause 15, PLMN 204/08 (2 digits).
+        let tlvs = [
+            0x01, 1, 0, 0x08, 0x02, 1, 0, 0x02, 0x03, 1, 0, 0x0f, //
+            0x10, 5, 0, 0xcc, 0, 0x08, 0, 0,
+        ];
+        let m = parsed(MessageType::Indication, msg::NETWORK_REJECT, &tlvs);
+        let r = NetworkReject::parse(&m).unwrap();
+        assert_eq!(
+            r,
+            NetworkReject {
+                radio_interface: radio_interface::LTE,
+                domain: service_domain::PS,
+                cause: 15,
+                plmn: Some((204, 8, false)),
+            }
+        );
+        assert_eq!(
+            reject_cause::name(r.cause),
+            "no suitable cells in tracking/location area"
+        );
+        // The cause is mandatory.
+        let m = parsed(MessageType::Indication, msg::NETWORK_REJECT, &tlvs[..8]);
+        assert_eq!(NetworkReject::parse(&m), Err(DecodeError::MissingTlv(0x03)));
+    }
+
+    #[test]
+    fn system_selection_preference_get_and_set() {
+        let tlvs = [
+            0x11, 2, 0, 0x1c, 0x00, // gsm|umts|lte
+            0x16, 1, 0, 0, // automatic
+            0x18, 4, 0, 2, 0, 0, 0, // CS+PS
+            0x1f, 4, 0, 1, 0, 0, 0, // voice-centric
+            0x20, 4, 0, 2, 0, 0, 0, // CS preferred
+            0x22, 2, 0, 0x10, 0x00, // LTE disabled
+            0x12, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, // band pref: not read
+        ];
+        let mock = service(vec![(
+            msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            tlvs.to_vec(),
+            vec![],
+        )]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        let p = nas.system_selection_preference(T).unwrap();
+        assert_eq!(
+            p,
+            SystemSelectionPreference {
+                mode_preference: Some(0x1c),
+                network_selection: Some(0),
+                service_domain: Some(2),
+                usage: Some(usage::VOICE_CENTRIC),
+                voice_domain: Some(2),
+                disabled_modes: Some(rat_mode::LTE),
+            }
+        );
+        assert_eq!(rat_mode::names(0x1c), "gsm|umts|lte");
+        assert_eq!(rat_mode::names(0), "none");
+        assert_eq!(rat_mode::names(0x110), "lte|0x100");
+        // A TLV of the wrong size is dropped.
+        let m = parsed(
+            MessageType::Response,
+            msg::GET_SYSTEM_SELECTION_PREFERENCE,
+            &[0x1f, 1, 0, 2, 0x22, 2, 0, 0, 0],
+        );
+        let p = SystemSelectionPreference::parse(&m).unwrap();
+        assert_eq!((p.usage, p.disabled_modes), (None, Some(0)));
+
+        // Data-centric until power cycle: TLV 0x17 = 0, 0x21 = 2, nothing
+        // else.
+        assert_eq!(
+            usage_request(usage::DATA_CENTRIC),
+            [0x17, 1, 0, 0x00, 0x21, 4, 0, 2, 0, 0, 0]
+        );
+        let mock = service(vec![(msg::SET_SYSTEM_SELECTION_PREFERENCE, vec![], vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        nas.set_usage(usage::DATA_CENTRIC, T).unwrap();
+        assert_eq!(
+            sent_payload(&mock, 0),
+            (
+                msg::SET_SYSTEM_SELECTION_PREFERENCE,
+                usage_request(usage::DATA_CENTRIC)
+            )
+        );
+    }
+
+    #[test]
+    fn lte_system_info() {
+        let mut v19 = vec![
+            1, 2, // domain PS
+            1, 2, // capability
+            1, 1, // roaming off
+            1, 0, // not forbidden
+            1, 0x34, 0x12, // LAC
+            1, 1, 2, 3, 4, // cell id
+            1, 2, 15, // reject: PS, cause 15
+            1,
+        ];
+        v19.extend_from_slice(b"204");
+        v19.extend_from_slice(b"08\xff");
+        v19.extend_from_slice(&[1, 0x78, 0x56]);
+        let mut tlvs = vec![0x14, 3, 0, 1, 1, 0, 0x19, v19.len() as u8, 0];
+        tlvs.extend_from_slice(&v19);
+        tlvs.extend_from_slice(&[0x21, 1, 0, 0, 0x29, 1, 0, 0]);
+        let mock = service(vec![(msg::GET_SYSTEM_INFO, tlvs, vec![])]);
+        let mut nas = Nas::new(Client::new(&mock, SERVER));
+        let si = nas.lte_system_info(T).unwrap();
+        assert_eq!(
+            si,
+            LteSystemInfo {
+                service_status: Some((service_status::LIMITED, service_status::LIMITED)),
+                reject: Some((service_domain::PS, 15)),
+                lte_voice: Some(false),
+                ims_voice: Some(false),
+            }
+        );
+        // Reject info not valid.
+        v19[16] = 0;
+        let mut tlvs = vec![0x19, v19.len() as u8, 0];
+        tlvs.extend_from_slice(&v19);
+        let m = parsed(MessageType::Response, msg::GET_SYSTEM_INFO, &tlvs);
+        assert_eq!(LteSystemInfo::parse(&m).unwrap().reject, None);
     }
 }

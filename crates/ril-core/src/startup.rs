@@ -10,11 +10,14 @@ use qmi::uim;
 /// UIM Register Events mask: card status changes.
 pub const UIM_EVENTS: u32 = uim::event::CARD_STATUS;
 
-/// NAS Register Indications: serving system and signal info only.
+/// NAS Register Indications: serving system, signal info and network
+/// rejects (with System Info indications left as they are: not
+/// registered, so not sent).
 pub fn nas_indications() -> IndicationRegistration {
     IndicationRegistration {
         serving_system: Some(true),
         signal_info: Some(true),
+        network_reject: Some((true, false)),
         ..Default::default()
     }
 }
@@ -40,8 +43,9 @@ mod tests {
     #[test]
     fn requests_encode() {
         let reg = nas_indications().encode();
-        // Serving system (0x13) and signal info (0x19), nothing else.
-        assert_eq!(reg, vec![0x13, 1, 0, 1, 0x19, 1, 0, 1]);
+        // Serving system (0x13), signal info (0x19) and network reject
+        // (0x21: enable, don't suppress System Info), nothing else.
+        assert_eq!(reg, vec![0x13, 1, 0, 1, 0x19, 1, 0, 1, 0x21, 2, 0, 1, 0]);
         let th = signal_thresholds().encode().unwrap();
         assert!(th.starts_with(&[0x10, 5, 0, 4]));
         assert_eq!(UIM_EVENTS, 1);

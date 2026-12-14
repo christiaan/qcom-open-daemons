@@ -225,6 +225,26 @@ fn register(name: String, binder: binder::SpIBinder) -> bool {
     }
 }
 
+/// A system property's value, `""` if unset.
+fn property(name: &str) -> String {
+    use core::ffi::{c_char, c_int};
+    extern "C" {
+        // bionic <sys/system_properties.h>.
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+    const PROP_VALUE_MAX: usize = 92;
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return String::new();
+    };
+    let mut buf = [0 as c_char; PROP_VALUE_MAX];
+    // SAFETY: `name` is NUL-terminated; `buf` holds PROP_VALUE_MAX bytes,
+    // the most bionic writes (value and NUL).
+    let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
+    let n = usize::try_from(n).unwrap_or(0).min(PROP_VALUE_MAX - 1);
+    let bytes: Vec<u8> = buf[..n].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub fn main() -> ExitCode {
     info!("starting");
     let ind = Arc::new(Indications::default());
@@ -235,7 +255,12 @@ pub fn main() -> ExitCode {
         emergency_calls: true,
         ..Config::default()
     };
-    let radio = Radio::new(config, ind.clone());
+    let mut radio = Radio::new(config, ind.clone());
+    // Data-centric unless the property says otherwise (#222): without
+    // IMS voice a voice-centric modem gives up LTE.
+    radio.set_usage_at_attach(crate::radio::usage_at_attach(&property(
+        "persist.vendor.radio.open.usage",
+    )));
     let slot = match Shared::new(radio) {
         Ok(s) => Arc::new(s),
         Err(e) => {

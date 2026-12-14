@@ -236,6 +236,30 @@ pub fn registration(ss: &ServingSystem, emergency_calls: bool) -> Registration {
     }
 }
 
+/// Sets `reasonForDenial` (AIDL `RegistrationFailCause`, the 3GPP
+/// mobility management cause) from a NAS Network Reject on the states that
+/// aren't registered in the domain it names: data for PS, voice for CS,
+/// and voice for PS too on LTE and NR (no circuit switching there, the
+/// voice state reports the PS domain).
+pub fn fill_reject_cause(reg: &mut Registration, r: &qmi::nas::NetworkReject) {
+    use qmi::nas::{radio_interface, service_domain};
+    let cs = matches!(r.domain, service_domain::CS | service_domain::CS_PS);
+    let ps = matches!(r.domain, service_domain::PS | service_domain::CS_PS);
+    let ps_only_rat = matches!(
+        r.radio_interface,
+        radio_interface::LTE | radio_interface::NR5G
+    );
+    let cause = i32::from(r.cause);
+    for (res, applies) in [
+        (&mut reg.voice, cs || (ps && ps_only_rat)),
+        (&mut reg.data, ps),
+    ] {
+        if applies && !res.reg_state.is_registered() {
+            res.reason_for_denial = cause;
+        }
+    }
+}
+
 /// Long and short operator names from QMI NAS Get PLMN Name, decoded
 /// ([`crate::text::network_name`]). Either may stand in for the other
 /// when the modem gives only one.

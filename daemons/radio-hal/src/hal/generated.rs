@@ -329,10 +329,10 @@ impl android_hardware_radio_network::aidl::android::hardware::radio::network::IR
         self.respond(|r| r.r#supplyNetworkDepersonalizationResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0))
     }
     fn r#setUsageSetting(&self, _arg_serial: i32, _arg_usageSetting: android_hardware_radio_network::aidl::android::hardware::radio::network::UsageSetting::UsageSetting) -> binder::Result<()> {
-        self.respond(|r| r.r#setUsageSettingResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setUsageSetting(_arg_serial, _arg_usageSetting)
     }
     fn r#getUsageSetting(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#getUsageSettingResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), Default::default()))
+        self.h_getUsageSetting(_arg_serial)
     }
     fn r#setEmergencyMode(&self, _arg_serial: i32, _arg_emcModeType: android_hardware_radio_network::aidl::android::hardware::radio::network::EmergencyMode::EmergencyMode) -> binder::Result<()> {
         self.respond(|r| r.r#setEmergencyModeResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))

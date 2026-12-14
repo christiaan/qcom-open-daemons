@@ -441,6 +441,25 @@ impl RadioNetwork {
     pub(super) fn h_getAllowedNetworkTypesBitmap(&self, serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#getAllowedNetworkTypesBitmapResponse(&info(serial, error::NONE), RAF))
     }
+
+    pub(super) fn h_getUsageSetting(&self, serial: i32) -> binder::Result<()> {
+        let (e, u) = match self.slot.with(|r| r.usage_setting()) {
+            Ok(u) => (error::NONE, u),
+            Err(e) => (e, 0),
+        };
+        self.respond(|r| {
+            r.r#getUsageSettingResponse(&info(serial, e), net::UsageSetting::UsageSetting(u))
+        })
+    }
+
+    pub(super) fn h_setUsageSetting(
+        &self,
+        serial: i32,
+        u: net::UsageSetting::UsageSetting,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.set_usage_setting(u.0));
+        self.respond(|r| r.r#setUsageSettingResponse(&info(serial, e)))
+    }
 }
 
 // ----- IRadioMessaging -----
