@@ -81,7 +81,7 @@ networks deliver SMS outside IMS at all.
   values. Unsolicited changes go to the `Callbacks` trait. Host-tested
   against a mock modem (`src/testutil.rs`).
 - `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS,
-  UIM and WMS on QRTR, attaches, polls the four sockets and applies what
+  UIM and WMS (and briefly Voice) on QRTR, attaches, polls the sockets and applies what
   arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the
   radio `UNAVAILABLE`) and waits again. Binder threads run requests on
   the slot under the same mutex (blocking QMI requests, 5 s timeout
