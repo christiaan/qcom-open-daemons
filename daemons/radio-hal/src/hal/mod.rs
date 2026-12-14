@@ -199,7 +199,14 @@ fn register(name: String, binder: binder::SpIBinder) -> bool {
 pub fn main() -> ExitCode {
     info!("starting");
     let ind = Arc::new(Indications::default());
-    let radio = Radio::new(Config::default(), ind.clone());
+    // Limited service is reported as emergency only (`_EM`) even though
+    // IRadioVoice is still a stub: Android then shows "emergency calls
+    // only" and offers the emergency dialer, as the owner wants (#222).
+    let config = Config {
+        emergency_calls: true,
+        ..Config::default()
+    };
+    let radio = Radio::new(config, ind.clone());
     let slot = match Shared::new(radio) {
         Ok(s) => Arc::new(s),
         Err(e) => {

@@ -290,14 +290,25 @@ pub fn fill_operator_names(reg: &mut Registration, names: &NetworkNames) {
 }
 
 /// Camped on a cell with limited service (not registered, but the cell
-/// would take emergency calls).
+/// would take emergency calls): the detailed status says LIMITED or
+/// LIMITED_REGIONAL. A modem that sends no detailed status (an older
+/// one) but reports a serving PLMN and a radio technology while "not
+/// registered" or "searching" is camped too: it wouldn't know either
+/// without a cell.
 fn camped(ss: &ServingSystem) -> bool {
-    ss.detailed_status.is_some_and(|d| {
-        matches!(
+    match ss.detailed_status {
+        Some(d) => matches!(
             d.status,
             service_status::LIMITED | service_status::LIMITED_REGIONAL
-        )
-    })
+        ),
+        None => {
+            matches!(
+                ss.registration.state,
+                registration_state::NOT_REGISTERED | registration_state::SEARCHING
+            ) && ss.plmn.is_some()
+                && radio_technology(ss) != RadioTechnology::Unknown
+        }
+    }
 }
 
 fn cell_identity(
@@ -647,6 +658,57 @@ pub(crate) mod tests {
         assert_eq!(r.voice.reg_state, RegState::NotRegMtNotSearchingOpEm);
         assert_eq!(r.voice.rat, RadioTechnology::Lte);
         assert_eq!(r.data.reg_state, RegState::NotRegMtNotSearchingOp);
+
+        // The same without the detailed status TLV, camped with a PLMN:
+        // still emergency only; and "searching" on a cell likewise.
+        for st in [
+            registration_state::NOT_REGISTERED,
+            registration_state::SEARCHING,
+        ] {
+            let m =
+                serving_system_msg(true, st, 0, 0, &[LTE], None, &[], Some((204, 16, "")), None);
+            let r = registration(&ss(&m), true);
+            let want = if st == registration_state::SEARCHING {
+                RegState::NotRegMtSearchingOpEm
+            } else {
+                RegState::NotRegMtNotSearchingOpEm
+            };
+            assert_eq!(r.voice.reg_state, want);
+            assert_eq!(r.voice.rat, RadioTechnology::Lte);
+            assert_ne!(r.voice.cell_identity, CellIdentity::None);
+        }
+        // Detailed status NONE (no service) is not camped even with a PLMN.
+        let none = serving_system_msg(
+            true,
+            registration_state::SEARCHING,
+            0,
+            0,
+            &[LTE],
+            None,
+            &[],
+            Some((204, 16, "")),
+            Some(service_status::NONE),
+        );
+        assert_eq!(
+            registration(&ss(&none), true).voice.reg_state,
+            RegState::NotRegMtSearchingOp
+        );
+        // Limited regional counts as limited.
+        let lr = serving_system_msg(
+            false,
+            registration_state::NOT_REGISTERED,
+            0,
+            0,
+            &[LTE],
+            None,
+            &[],
+            Some((204, 16, "")),
+            Some(service_status::LIMITED_REGIONAL),
+        );
+        assert_eq!(
+            registration(&ss(&lr), true).voice.reg_state,
+            RegState::NotRegMtNotSearchingOpEm
+        );
 
         let denied = serving_system_msg(
             false,
