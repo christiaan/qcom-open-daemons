@@ -101,6 +101,9 @@ impl<T: Transport, C: Callbacks> Gnss<T, C> {
 
     /// An `IGnss` call.
     pub fn request(&mut self, r: Request) {
+        // Start/stop and the position mode options (mode, interval,
+        // accuracy); no position.
+        info!("framework request {r:?}");
         if r == Request::Start && self.started.is_none() {
             self.started = Some(Instant::now());
         }
@@ -194,6 +197,14 @@ impl<T: Transport, C: Callbacks> Gnss<T, C> {
                             if let Some(t) = self.started.take() {
                                 // Elapsed time only, never the position.
                                 info!("first fix {} ms after start", t.elapsed().as_millis());
+                            }
+                        }
+                        if let Callback::SvStatus(list) = &c {
+                            static FIRST: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(true);
+                            if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                // Count only.
+                                info!("first SV status: {} satellites", list.len());
                             }
                         }
                         self.cb.notify(c)

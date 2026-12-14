@@ -81,10 +81,12 @@ impl IVibrator for VibratorHal {
     }
 
     fn off(&self) -> R<()> {
+        info!("off");
         self.0.off().map_err(status)
     }
 
     fn on(&self, timeout_ms: i32, cb: Option<&Strong<dyn IVibratorCallback>>) -> R<()> {
+        info!("on {timeout_ms} ms");
         self.0.on(timeout_ms, done(cb)).map_err(status)
     }
 
@@ -100,7 +102,11 @@ impl IVibrator for VibratorHal {
         let Some(s) = strength(s) else {
             return Err(Status::from(ExceptionCode::ILLEGAL_ARGUMENT));
         };
-        self.0.perform(e, s, done(cb)).map_err(status)
+        let r = self.0.perform(e, s, done(cb)).map_err(status);
+        if let Ok(ms) = &r {
+            info!("perform {e:?} {s:?} -> {ms} ms");
+        }
+        r
     }
 
     fn getSupportedEffects(&self) -> R<Vec<Effect>> {
@@ -113,6 +119,7 @@ impl IVibrator for VibratorHal {
     }
 
     fn setAmplitude(&self, amplitude: f32) -> R<()> {
+        info!("setAmplitude {amplitude}");
         self.0.set_amplitude(amplitude).map_err(status)
     }
 
