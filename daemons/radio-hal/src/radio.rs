@@ -1068,8 +1068,8 @@ mod tests {
         assert!(r.mode_poll_due().is_none());
         // Android then sends setRadioPower(true): online.
         m.dms.reply(SET, ok(&[]));
-        m.dms
-            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, ONLINE]));
+        m.dms.reply_once(GET, mode_tlvs(LOW_POWER, None));
+        m.dms.reply(GET, mode_tlvs(ONLINE, None));
         assert_eq!(r.set_radio_power(true), error::NONE);
         assert_eq!(m.dms.payloads(SET), vec![vec![0x01, 1, 0, ONLINE]]);
         assert_eq!(r.state().radio_state(), RadioState::On);
