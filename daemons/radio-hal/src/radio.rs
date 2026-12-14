@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! One slot's radio: the QMI DMS, NAS and UIM clients, the
+//! One slot's radio: the QMI DMS, NAS, UIM and WMS clients, the
 //! [`ril_core::RilState`] model fed from them, and the requests of
-//! `IRadioModem`, `IRadioSim`, `IRadioNetwork` and `IRadioConfig` that
-//! reach the modem, answered with `ril_core::aidl` mirror types and
+//! `IRadioModem`, `IRadioSim`, `IRadioNetwork`, `IRadioMessaging` and
+//! `IRadioConfig` that reach the modem, answered with `ril_core::aidl` mirror types and
 //! `RadioError` values.
 //!
 //! No binder here: the AIDL glue (`hal`, Android only) converts what these
@@ -12,12 +12,13 @@
 //! host against a mock transport.
 
 use qmi::uim;
-use qmi::{dms, nas, Message, Sensitive, Transport};
+use qmi::{dms, nas, wms, Message, Sensitive, Transport};
 use ril_core::aidl::{
     app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
     SignalStrength, SimApdu,
 };
 use ril_core::pin::{self, Action, PinResult, Which};
+use ril_core::sms::{self, GsmBroadcastConfig, MtKind, SendResult};
 use ril_core::{channel, files, iccio, modem, sim, startup};
 use ril_core::{Config, Event, Notification, RilState};
 use std::collections::VecDeque;
@@ -25,6 +26,11 @@ use std::time::{Duration, Instant};
 
 /// How long one QMI request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long WMS Raw Send may take: the modem answers after the network's
+/// RP-ACK or RP-ERROR (TS 24.011's TR1M runs 35 to 45 s). The radio's lock
+/// is held meanwhile, as for every request.
+pub const SMS_SEND_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// `RadioError` values this crate answers with that `ril_core::aidl`
 /// doesn't list (AIDL `android.hardware.radio.RadioError`).
@@ -38,6 +44,7 @@ pub struct Clients<T: Transport> {
     pub dms: dms::Dms<T>,
     pub nas: nas::Nas<T>,
     pub uim: uim::Uim<T>,
+    pub wms: wms::Wms<T>,
 }
 
 /// Which client a readable socket belongs to.
@@ -46,16 +53,18 @@ pub enum Svc {
     Dms,
     Nas,
     Uim,
+    Wms,
 }
 
 impl Svc {
-    pub const ALL: [Svc; 3] = [Svc::Dms, Svc::Nas, Svc::Uim];
+    pub const ALL: [Svc; 4] = [Svc::Dms, Svc::Nas, Svc::Uim, Svc::Wms];
 
     fn number(self) -> u32 {
         match self {
             Svc::Dms => qmi::service::DMS,
             Svc::Nas => qmi::service::NAS,
             Svc::Uim => qmi::service::UIM,
+            Svc::Wms => qmi::service::WMS,
         }
     }
 }
@@ -66,6 +75,7 @@ impl<T: Transport> Clients<T> {
             Svc::Dms => self.dms.client(),
             Svc::Nas => self.nas.client(),
             Svc::Uim => self.uim.client(),
+            Svc::Wms => self.wms.client(),
         }
     }
 }
@@ -155,6 +165,15 @@ pub trait Callbacks {
     fn network_state_changed(&self);
     /// `IRadioNetworkIndication.currentSignalStrength`.
     fn current_signal_strength(&self, s: &SignalStrength);
+    /// `IRadioMessagingIndication.newSms` (SMSC address first). False if
+    /// Android hasn't registered its messaging callbacks yet (the HAL then
+    /// refuses the message so that the network retries).
+    fn new_sms(&self, pdu: &[u8]) -> bool;
+    /// `IRadioMessagingIndication.newSmsStatusReport`; false as for
+    /// [`Callbacks::new_sms`].
+    fn new_sms_status_report(&self, pdu: &[u8]) -> bool;
+    /// `IRadioMessagingIndication.newSmsOnSim`.
+    fn new_sms_on_sim(&self, record: i32);
 }
 
 impl<C: Callbacks + ?Sized> Callbacks for std::sync::Arc<C> {
@@ -170,6 +189,35 @@ impl<C: Callbacks + ?Sized> Callbacks for std::sync::Arc<C> {
     fn current_signal_strength(&self, s: &SignalStrength) {
         (**self).current_signal_strength(s)
     }
+    fn new_sms(&self, pdu: &[u8]) -> bool {
+        (**self).new_sms(pdu)
+    }
+    fn new_sms_status_report(&self, pdu: &[u8]) -> bool {
+        (**self).new_sms_status_report(pdu)
+    }
+    fn new_sms_on_sim(&self, record: i32) {
+        (**self).new_sms_on_sim(record)
+    }
+}
+
+/// How MT SMS reach the HAL (WMS Set Routes at attach).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmsRoute {
+    /// Not set (detached, or Set Routes failed both ways).
+    Unknown,
+    /// Passed through; the HAL acks on Android's
+    /// `acknowledgeLastIncomingGsmSms` ([`sms::routes`]).
+    Transfer,
+    /// Stored in NV; the HAL reads, forwards and deletes them
+    /// ([`sms::fallback_routes`]).
+    StoreNv,
+}
+
+/// An MT message passed to Android that the modem waits for an ack of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAck {
+    transaction_id: u32,
+    sms_on_ims: Option<bool>,
 }
 
 /// Maps a failed QMI exchange to the `RadioError` to answer.
@@ -236,6 +284,12 @@ pub struct Radio<T: Transport, C: Callbacks> {
     /// (once per insertion; cleared when the card or the modem goes).
     provision_sent: bool,
     thresholds: nas::SignalThresholds,
+    sms_route: SmsRoute,
+    /// The last MT message given to Android with an ack outstanding.
+    pending_ack: Option<PendingAck>,
+    /// The last `setGsmBroadcastConfig`/`Activation`, for
+    /// `getGsmBroadcastConfig` when the modem doesn't answer it.
+    broadcast: (bool, Vec<wms::BroadcastChannel>),
     cb: C,
 }
 
@@ -252,6 +306,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             sub_ready: false,
             provision_sent: false,
             thresholds: startup::signal_thresholds(),
+            sms_route: SmsRoute::Unknown,
+            pending_ack: None,
+            broadcast: (false, Vec::new()),
             cb,
         }
     }
@@ -335,7 +392,39 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         for e in events {
             self.apply(e);
         }
+        self.setup_wms();
         self.drain();
+    }
+
+    /// WMS: new-MT-message indications on, and the routes (ril-core's
+    /// `sms::routes`, else `sms::fallback_routes`).
+    fn setup_wms(&mut self) {
+        let Some(c) = self.clients.as_mut() else {
+            return;
+        };
+        if let Err(e) = c.wms.set_event_report(true, TIMEOUT) {
+            warn!("WMS Set Event Report: {e}");
+        }
+        self.sms_route = match c.wms.set_routes(&sms::routes(), true, TIMEOUT) {
+            Ok(()) => SmsRoute::Transfer,
+            Err(e) => {
+                warn!("WMS Set Routes (transfer): {e}; storing MT SMS in NV instead");
+                match c.wms.set_routes(&sms::fallback_routes(), false, TIMEOUT) {
+                    Ok(()) => SmsRoute::StoreNv,
+                    Err(e) => {
+                        warn!("WMS Set Routes (NV): {e}; MT SMS follow the modem's routes");
+                        SmsRoute::Unknown
+                    }
+                }
+            }
+        };
+        info!("MT SMS route: {:?}", self.sms_route);
+    }
+
+    /// The MT SMS route set at attach.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sms_route(&self) -> SmsRoute {
+        self.sms_route
     }
 
     /// The modem's services went away (QRTR `DEL_SERVER`, a modem
@@ -344,6 +433,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         self.clients = None;
         self.power_retry = None;
         self.mode_poll = None;
+        self.sms_route = SmsRoute::Unknown;
+        self.pending_ack = None;
         self.apply(Event::ModemGone);
     }
 
@@ -383,6 +474,10 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 return;
             }
             for (s, m) in msgs {
+                if s == Svc::Wms {
+                    self.on_wms(&m);
+                    continue;
+                }
                 match Event::from_indication(s.number(), &m) {
                     Ok(Some(e)) => self.apply(e),
                     Ok(None) => {}
@@ -1064,6 +1159,316 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 warn!("NAS Config Signal Info: {e}");
                 radio_error_of(&e)
             }
+        }
+    }
+
+    // ----- IRadioMessaging -----
+
+    /// A WMS indication: an MT message passed through (forwarded, ack
+    /// held for Android) or stored (NV: read, forwarded, deleted; SIM:
+    /// `newSmsOnSim`). Logs kinds, lengths and indices only.
+    fn on_wms(&mut self, m: &Message) {
+        if m.msg_type() != qmi::MessageType::Indication || m.msg_id() != wms::msg::EVENT_REPORT {
+            return;
+        }
+        let ev = match wms::EventReport::parse(m) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("WMS Event Report: {e}");
+                return;
+            }
+        };
+        if let Some(t) = ev.transferred {
+            self.on_transferred(&t, ev.sms_on_ims);
+        }
+        if let Some(st) = ev.stored {
+            self.on_stored(st);
+        }
+    }
+
+    /// Hands a 3GPP MT PDU to Android; false if Android didn't take it.
+    fn forward_mt(&self, pdu: &[u8]) -> bool {
+        match sms::mt_kind(pdu) {
+            Some(MtKind::Deliver) => {
+                info!("MT SMS: {} bytes", pdu.len());
+                self.cb.new_sms(pdu)
+            }
+            Some(MtKind::StatusReport) => {
+                info!("MT SMS status report: {} bytes", pdu.len());
+                self.cb.new_sms_status_report(pdu)
+            }
+            None => {
+                warn!(
+                    "MT SMS of {} bytes: not a DELIVER or STATUS-REPORT",
+                    pdu.len()
+                );
+                false
+            }
+        }
+    }
+
+    fn on_transferred(&mut self, t: &wms::TransferredMessage, sms_on_ims: Option<bool>) {
+        let wants_ack = t.ack_indicator == wms::ack_indicator::SEND;
+        let delivered = if t.format == wms::format::GSM_WCDMA_POINT_TO_POINT {
+            self.forward_mt(t.pdu.expose())
+        } else {
+            // Broadcast, MWI or CDMA: nothing Android takes here; acked
+            // so that the network doesn't send it again.
+            info!(
+                "MT message format {} ({} bytes) not forwarded",
+                t.format,
+                t.pdu.expose().len()
+            );
+            if wants_ack {
+                self.send_ack(t.transaction_id, sms_on_ims, None);
+            }
+            return;
+        };
+        if !wants_ack {
+            return;
+        }
+        let ack = PendingAck {
+            transaction_id: t.transaction_id,
+            sms_on_ims,
+        };
+        if delivered {
+            if let Some(old) = self.pending_ack.replace(ack) {
+                warn!(
+                    "MT SMS: transaction {} replaced before Android acked it",
+                    old.transaction_id
+                );
+            }
+        } else {
+            // Not taken (no messaging callback yet, or not a PDU Android
+            // reads): refuse it; the SMSC tries again later.
+            self.send_ack(t.transaction_id, sms_on_ims, sms::ack_failure(false, 0xff));
+        }
+    }
+
+    fn on_stored(&mut self, st: wms::StoredMessage) {
+        match st.storage {
+            wms::storage::UIM => {
+                // EF SMS records count from 1; WMS indices from 0
+                // (unverified on doha).
+                info!("MT SMS stored on the SIM, index {}", st.index);
+                self.cb.new_sms_on_sim(st.index as i32 + 1);
+            }
+            wms::storage::NV => {
+                let Some(c) = self.clients.as_mut() else {
+                    return;
+                };
+                let mode = Some(wms::mode::GSM_WCDMA);
+                match c.wms.raw_read(st.storage, st.index, mode, TIMEOUT) {
+                    Ok(r) if r.format == wms::format::GSM_WCDMA_POINT_TO_POINT => {
+                        if !self.forward_mt(r.pdu.expose()) {
+                            // Kept in NV for a later read (not retried
+                            // yet: logged).
+                            warn!("MT SMS NV index {} not taken by Android; kept", st.index);
+                            return;
+                        }
+                    }
+                    Ok(r) => info!("stored MT message format {} not forwarded", r.format),
+                    Err(e) => {
+                        warn!("WMS Raw Read NV index {}: {e}", st.index);
+                        return;
+                    }
+                }
+                if let Some(c) = self.clients.as_mut() {
+                    if let Err(e) = c.wms.delete(st.storage, st.index, mode, TIMEOUT) {
+                        warn!("WMS Delete NV index {}: {e}", st.index);
+                    }
+                }
+            }
+            s => info!("MT SMS stored in storage {s}, index {}: ignored", st.index),
+        }
+    }
+
+    fn send_ack(
+        &mut self,
+        transaction_id: u32,
+        sms_on_ims: Option<bool>,
+        failure: Option<(u8, u8)>,
+    ) -> i32 {
+        let ack = wms::SendAck {
+            transaction_id,
+            protocol: wms::protocol::WCDMA,
+            success: failure.is_none(),
+            gsm_failure: failure,
+            sms_on_ims,
+        };
+        let r = match self.clients() {
+            Ok(c) => c.wms.send_ack(&ack, TIMEOUT),
+            Err(e) => return e,
+        };
+        match r {
+            Ok(()) => error::NONE,
+            Err(e) => {
+                warn!("WMS Send Ack (transaction {transaction_id}): {e}");
+                radio_error_of(&e)
+            }
+        }
+    }
+
+    /// `sendSms` and `sendSmsExpectMore`: WMS Raw Send of the SMSC field
+    /// and the TPDU (ril-core's `sms::send_payload`), answered with
+    /// `sms::send_result`.
+    pub fn send_sms(&mut self, smsc_pdu_hex: &str, pdu_hex: &str) -> (i32, SendResult) {
+        let none = SendResult {
+            message_ref: 0,
+            error_code: -1,
+        };
+        if let Err(e) = self
+            .clients()
+            .map(|_| ())
+            .and_then(|()| self.card_present())
+        {
+            info!("SMS send refused: error {e}");
+            return (e, none);
+        }
+        let mut pdu = match sms::send_payload(smsc_pdu_hex, pdu_hex) {
+            Ok(p) => p.into_inner(),
+            Err(e) => {
+                info!("SMS send refused: malformed PDU");
+                return (e, none);
+            }
+        };
+        let req = wms::RawSend {
+            format: wms::format::GSM_WCDMA_POINT_TO_POINT,
+            pdu: &pdu,
+            link_timer: None,
+            sms_on_ims: None,
+        };
+        let len = pdu.len();
+        let r = self
+            .clients
+            .as_mut()
+            .map(|c| c.wms.raw_send(&req, SMS_SEND_TIMEOUT));
+        qmi::wipe(&mut pdu);
+        let Some(r) = r else {
+            return (error::RADIO_NOT_AVAILABLE, none);
+        };
+        self.drain();
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("WMS Raw Send ({len} bytes): {e}");
+                let code = match e {
+                    // The message may have left: no retry, no duplicate.
+                    qmi::Error::Timeout => sms::error::GENERIC_FAILURE,
+                    e => radio_error_of(&e),
+                };
+                return (code, none);
+            }
+        };
+        let (e, res) = sms::send_result(&r);
+        if e == error::NONE {
+            info!("SMS sent: {len} bytes, message ref {}", res.message_ref);
+        } else {
+            info!(
+                "SMS send failed: QMI error {}, cause {}, failure type {:?} -> error {e}",
+                r.result.error, res.error_code, r.delivery_failure_type
+            );
+        }
+        (e, res)
+    }
+
+    /// `acknowledgeLastIncomingGsmSms`: WMS Send Ack for the message
+    /// Android was given, if the modem waits for one; otherwise nothing
+    /// to do (stored route, or the modem acked by itself).
+    pub fn ack_gsm_sms(&mut self, success: bool, cause: i32) -> i32 {
+        let Some(p) = self.pending_ack.take() else {
+            return error::NONE;
+        };
+        let failure = sms::ack_failure(success, cause);
+        if !success {
+            info!("MT SMS refused by Android, cause {cause:#x}");
+        }
+        self.send_ack(p.transaction_id, p.sms_on_ims, failure)
+    }
+
+    /// `getSmscAddress`.
+    pub fn smsc_address(&mut self) -> Result<Sensitive<String>, i32> {
+        let r = self.clients()?.wms.smsc_address(TIMEOUT);
+        self.drain();
+        match r {
+            Ok(a) => Ok(sms::smsc_to_android(&a)),
+            Err(e) => {
+                warn!("WMS Get SMSC Address: {e}");
+                Err(radio_error_of(&e))
+            }
+        }
+    }
+
+    /// `setSmscAddress`.
+    pub fn set_smsc_address(&mut self, smsc: &str) -> i32 {
+        let (digits, ty) = match sms::smsc_from_android(smsc) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let r = match self.clients() {
+            Ok(c) => c.wms.set_smsc_address(digits.expose(), Some(ty), TIMEOUT),
+            Err(e) => return e,
+        };
+        self.drain();
+        match r {
+            Ok(()) => error::NONE,
+            Err(e) => {
+                warn!("WMS Set SMSC Address: {e}");
+                radio_error_of(&e)
+            }
+        }
+    }
+
+    /// `setGsmBroadcastConfig`: WMS Set Broadcast Config. Cell broadcast
+    /// is optional: a modem failure is logged and answered NONE, so that
+    /// Android doesn't retry it forever.
+    pub fn set_gsm_broadcast_config(&mut self, cfg: &[GsmBroadcastConfig]) -> i32 {
+        let ch = sms::broadcast_channels(cfg);
+        self.broadcast.1 = ch.clone();
+        if let Ok(c) = self.clients() {
+            if let Err(e) = c
+                .wms
+                .set_broadcast_config(wms::mode::GSM_WCDMA, &ch, TIMEOUT)
+            {
+                warn!(
+                    "WMS Set Broadcast Config ({} ranges): {e}; ignored",
+                    ch.len()
+                );
+            }
+        }
+        self.drain();
+        error::NONE
+    }
+
+    /// `setGsmBroadcastActivation`, as [`Radio::set_gsm_broadcast_config`].
+    pub fn set_gsm_broadcast_activation(&mut self, activate: bool) -> i32 {
+        self.broadcast.0 = activate;
+        if let Ok(c) = self.clients() {
+            if let Err(e) = c
+                .wms
+                .set_broadcast_activation(wms::mode::GSM_WCDMA, activate, TIMEOUT)
+            {
+                warn!("WMS Set Broadcast Activation {activate}: {e}; ignored");
+            }
+        }
+        self.drain();
+        error::NONE
+    }
+
+    /// `getGsmBroadcastConfig`: the modem's, else the last one set.
+    pub fn gsm_broadcast_config(&mut self) -> Vec<GsmBroadcastConfig> {
+        let r = self
+            .clients()
+            .ok()
+            .map(|c| c.wms.broadcast_config(wms::mode::GSM_WCDMA, TIMEOUT));
+        self.drain();
+        match r {
+            Some(Ok(c)) => sms::broadcast_configs(&c.channels),
+            Some(Err(e)) => {
+                warn!("WMS Get Broadcast Config: {e}");
+                sms::broadcast_configs(&self.broadcast.1)
+            }
+            None => sms::broadcast_configs(&self.broadcast.1),
         }
     }
 }
@@ -1777,5 +2182,245 @@ mod tests {
             radio_error_of(&qmi::Error::Qmi(qmi::ResponseResult::failure(3))),
             error::MODEM_ERR
         );
+    }
+
+    // ----- SMS -----
+
+    /// A made-up SMS-DELIVER: no SMSC, TP-MTI 0, then filler.
+    const MT_PDU: [u8; 6] = [0x00, 0x04, 0x0b, 0x91, 0x13, 0x00];
+    /// A made-up SMS-STATUS-REPORT (TP-MTI 2).
+    const SR_PDU: [u8; 4] = [0x00, 0x06, 0x2a, 0x00];
+
+    /// Event Report TLV 0x11 (transfer route) with `pdu`, and TLV 0x16.
+    fn transferred(ack: u8, txn: u32, format: u8, pdu: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x11];
+        v.extend_from_slice(&((8 + pdu.len()) as u16).to_le_bytes());
+        v.push(ack);
+        v.extend_from_slice(&txn.to_le_bytes());
+        v.push(format);
+        v.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
+        v.extend_from_slice(pdu);
+        v.extend_from_slice(&[0x16, 1, 0, 0]);
+        v
+    }
+
+    fn ready_sim_modem() -> Modem {
+        let m = Modem::new();
+        m.no_sim_online();
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        m
+    }
+
+    #[test]
+    fn wms_set_up_at_attach() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let r = m.radio();
+        assert_eq!(
+            m.wms.payloads(wms::msg::EVENT_REPORT),
+            vec![vec![0x10, 1, 0, 1]]
+        );
+        assert_eq!(
+            m.wms.payloads(wms::msg::SET_ROUTES),
+            vec![wms::set_routes_request(&sms::routes(), true)]
+        );
+        assert_eq!(r.sms_route(), SmsRoute::Transfer);
+
+        // The modem refuses the transfer routes: NV storage instead.
+        let m = Modem::new();
+        m.no_sim_online();
+        m.wms.reply_once(
+            wms::msg::SET_ROUTES,
+            fail(error_code::INVALID_ARGUMENT, &[]),
+        );
+        let mut r = m.radio();
+        assert_eq!(r.sms_route(), SmsRoute::StoreNv);
+        assert_eq!(
+            m.wms.payloads(wms::msg::SET_ROUTES)[1],
+            wms::set_routes_request(&sms::fallback_routes(), false)
+        );
+        r.detach();
+        assert_eq!(r.sms_route(), SmsRoute::Unknown);
+    }
+
+    #[test]
+    fn send_sms_encodes_and_maps() {
+        let m = ready_sim_modem();
+        m.wms.reply(wms::msg::RAW_SEND, ok(&[0x01, 2, 0, 7, 0]));
+        let mut r = m.radio();
+        let (e, res) = r.send_sms("", "0100");
+        assert_eq!(e, error::NONE);
+        assert_eq!(res.message_ref, 7);
+        // Format 6, PDU of 3 bytes: the default-SMSC byte, then the TPDU.
+        assert_eq!(
+            m.wms.last(wms::msg::RAW_SEND).1,
+            vec![0x01, 6, 0, 6, 3, 0, 0x00, 0x01, 0x00]
+        );
+
+        // Unassigned number: RP cause 1, permanent.
+        m.wms.reply_once(
+            wms::msg::RAW_SEND,
+            fail(54, &[0x12, 3, 0, 1, 0, 0, 0x13, 1, 0, 1]),
+        );
+        let (e, res) = r.send_sms("", "0100");
+        assert_eq!((e, res.error_code), (sms::error::GENERIC_FAILURE, 1));
+        // Temporary: Android retries.
+        m.wms.reply_once(
+            wms::msg::RAW_SEND,
+            fail(54, &[0x12, 3, 0, 41, 0, 0, 0x13, 1, 0, 0]),
+        );
+        assert_eq!(r.send_sms("", "0100").0, sms::error::SMS_SEND_FAIL_RETRY);
+        assert_eq!(r.send_sms("07", "01").0, sms::error::INVALID_SMS_FORMAT);
+        assert_eq!(m.wms.payloads(wms::msg::RAW_SEND).len(), 3);
+    }
+
+    #[test]
+    fn send_sms_without_sim_or_modem() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        assert_eq!(r.send_sms("", "0100").0, error::INVALID_SIM_STATE);
+        assert!(m.wms.payloads(wms::msg::RAW_SEND).is_empty());
+        r.detach();
+        assert_eq!(r.send_sms("", "0100").0, error::RADIO_NOT_AVAILABLE);
+    }
+
+    #[test]
+    fn mt_sms_forwarded_and_acked() {
+        let m = ready_sim_modem();
+        m.wms.reply(wms::msg::SEND_ACK, ok(&[]));
+        let mut r = m.radio();
+        r.callbacks().clear();
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &transferred(wms::ack_indicator::SEND, 9, 6, &MT_PDU),
+        );
+        r.process(Svc::Wms);
+        assert_eq!(r.callbacks().log(), vec![Cb::NewSms(MT_PDU.to_vec())]);
+        // Nothing acked until Android says so.
+        assert!(m.wms.payloads(wms::msg::SEND_ACK).is_empty());
+        assert_eq!(r.ack_gsm_sms(true, 0), error::NONE);
+        assert_eq!(
+            m.wms.payloads(wms::msg::SEND_ACK),
+            vec![vec![0x01, 6, 0, 9, 0, 0, 0, 1, 1, 0x12, 1, 0, 0]]
+        );
+        // A second ack has nothing to ack.
+        assert_eq!(r.ack_gsm_sms(true, 0), error::NONE);
+        assert_eq!(m.wms.payloads(wms::msg::SEND_ACK).len(), 1);
+
+        // A status report, refused by Android for lack of memory.
+        r.callbacks().clear();
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &transferred(wms::ack_indicator::SEND, 10, 6, &SR_PDU),
+        );
+        r.process(Svc::Wms);
+        assert_eq!(r.callbacks().log(), vec![Cb::StatusReport(SR_PDU.to_vec())]);
+        assert_eq!(r.ack_gsm_sms(false, sms::ACK_MEMORY_EXCEEDED), error::NONE);
+        assert_eq!(
+            m.wms.last(wms::msg::SEND_ACK).1,
+            vec![0x01, 6, 0, 10, 0, 0, 0, 1, 0, 0x11, 2, 0, 0x16, 0xd3, 0x12, 1, 0, 0]
+        );
+    }
+
+    #[test]
+    fn mt_sms_refused_without_callbacks() {
+        let m = ready_sim_modem();
+        m.wms.reply(wms::msg::SEND_ACK, ok(&[]));
+        let mut r = m.radio();
+        r.callbacks().no_sms.set(true);
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &transferred(wms::ack_indicator::SEND, 3, 6, &MT_PDU),
+        );
+        r.process(Svc::Wms);
+        // Nacked at once (RP 111, TP 0xFF): the SMSC retries later.
+        assert_eq!(
+            m.wms.last(wms::msg::SEND_ACK).1,
+            vec![0x01, 6, 0, 3, 0, 0, 0, 1, 0, 0x11, 2, 0, 0x6f, 0xff, 0x12, 1, 0, 0]
+        );
+        assert_eq!(r.ack_gsm_sms(true, 0), error::NONE);
+        assert_eq!(m.wms.payloads(wms::msg::SEND_ACK).len(), 1);
+
+        // A broadcast-format message is acked and not forwarded.
+        r.callbacks().no_sms.set(false);
+        r.callbacks().clear();
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &transferred(wms::ack_indicator::SEND, 4, wms::format::MWI, &MT_PDU),
+        );
+        r.process(Svc::Wms);
+        assert!(r.callbacks().log().is_empty());
+        assert_eq!(
+            m.wms.last(wms::msg::SEND_ACK).1[..9],
+            [0x01, 6, 0, 4, 0, 0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn stored_mt_sms_read_and_deleted() {
+        let m = ready_sim_modem();
+        let mut read = vec![0x01, (4 + MT_PDU.len()) as u8, 0, wms::tag::MT_NOT_READ, 6];
+        read.extend_from_slice(&(MT_PDU.len() as u16).to_le_bytes());
+        read.extend_from_slice(&MT_PDU);
+        m.wms.reply(wms::msg::RAW_READ, ok(&read));
+        m.wms.reply(wms::msg::DELETE, ok(&[]));
+        let mut r = m.radio();
+        r.callbacks().clear();
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &[0x10, 5, 0, wms::storage::NV, 3, 0, 0, 0],
+        );
+        r.process(Svc::Wms);
+        assert_eq!(r.callbacks().log(), vec![Cb::NewSms(MT_PDU.to_vec())]);
+        assert_eq!(
+            m.wms.last(wms::msg::DELETE).1,
+            wms::delete_request(wms::storage::NV, Some(3), None, Some(wms::mode::GSM_WCDMA))
+        );
+        // Stored on the SIM: Android reads the record itself.
+        r.callbacks().clear();
+        m.wms.indicate(
+            wms::msg::EVENT_REPORT,
+            &[0x10, 5, 0, wms::storage::UIM, 0, 0, 0, 0],
+        );
+        r.process(Svc::Wms);
+        assert_eq!(r.callbacks().log(), vec![Cb::SmsOnSim(1)]);
+        assert_eq!(m.wms.payloads(wms::msg::DELETE).len(), 1);
+    }
+
+    #[test]
+    fn smsc_and_broadcast() {
+        let m = ready_sim_modem();
+        let mut t = vec![0x01, 15, 0];
+        t.extend_from_slice(b"145");
+        t.push(11);
+        t.extend_from_slice(b"31600000000");
+        m.wms.reply(wms::msg::GET_SMSC_ADDRESS, ok(&t));
+        m.wms.reply(wms::msg::SET_SMSC_ADDRESS, ok(&[]));
+        let mut r = m.radio();
+        assert_eq!(r.smsc_address().unwrap().expose(), "+31600000000");
+        assert_eq!(r.set_smsc_address("+31600000001"), error::NONE);
+        assert_eq!(
+            m.wms.last(wms::msg::SET_SMSC_ADDRESS).1,
+            wms::set_smsc_address_request("+31600000001", Some("145"))
+        );
+        assert_eq!(r.set_smsc_address("abc"), sms::error::INVALID_SMSC_ADDRESS);
+
+        // The modem refuses broadcast config (mock: NOT_SUPPORTED):
+        // accepted anyway, and read back from what was set.
+        let cfg = [GsmBroadcastConfig {
+            from_service_id: 4370,
+            to_service_id: 4383,
+            from_code_scheme: 0,
+            to_code_scheme: 255,
+            selected: true,
+        }];
+        assert_eq!(r.set_gsm_broadcast_config(&cfg), error::NONE);
+        assert_eq!(r.set_gsm_broadcast_activation(true), error::NONE);
+        assert!(m.wms.sent_ids().contains(&wms::msg::SET_BROADCAST_CONFIG));
+        assert_eq!(r.gsm_broadcast_config(), cfg);
     }
 }

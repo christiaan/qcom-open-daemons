@@ -6,11 +6,11 @@
 
 use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
 use qmi::uim::{app_state, app_type, card_state, pin_state};
-use qmi::{dms, nas, uim, Message, MessageType, Transport};
+use qmi::{dms, nas, uim, wms, Message, MessageType, Transport};
 use qrtr::{Addr, CtrlPacket, PORT_CTRL};
 use ril_core::aidl::{RadioState, SignalStrength};
 use ril_core::Config;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -160,41 +160,71 @@ pub enum Cb {
     Sim(i32),
     Network,
     Signal,
+    /// `newSms` with this PDU.
+    NewSms(Vec<u8>),
+    StatusReport(Vec<u8>),
+    SmsOnSim(i32),
 }
 
 #[derive(Default)]
-pub struct Recorder(RefCell<Vec<Cb>>);
+pub struct Recorder {
+    log: RefCell<Vec<Cb>>,
+    /// Refuse MT SMS (no messaging callback registered).
+    pub no_sms: Cell<bool>,
+}
 
 impl Recorder {
     pub fn log(&self) -> Vec<Cb> {
-        self.0.borrow().clone()
+        self.log.borrow().clone()
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.log.borrow_mut().clear();
+    }
+
+    fn push(&self, c: Cb) {
+        self.log.borrow_mut().push(c);
     }
 }
 
 impl Callbacks for Recorder {
     fn radio_state_changed(&self, state: RadioState) {
-        self.0.borrow_mut().push(Cb::Radio(state));
+        self.push(Cb::Radio(state));
     }
     fn sim_status_changed(&self, slot: &SlotStatus) {
-        self.0.borrow_mut().push(Cb::Sim(slot.card_state));
+        self.push(Cb::Sim(slot.card_state));
     }
     fn network_state_changed(&self) {
-        self.0.borrow_mut().push(Cb::Network);
+        self.push(Cb::Network);
     }
     fn current_signal_strength(&self, _s: &SignalStrength) {
-        self.0.borrow_mut().push(Cb::Signal);
+        self.push(Cb::Signal);
+    }
+    fn new_sms(&self, pdu: &[u8]) -> bool {
+        if self.no_sms.get() {
+            return false;
+        }
+        self.push(Cb::NewSms(pdu.to_vec()));
+        true
+    }
+    fn new_sms_status_report(&self, pdu: &[u8]) -> bool {
+        if self.no_sms.get() {
+            return false;
+        }
+        self.push(Cb::StatusReport(pdu.to_vec()));
+        true
+    }
+    fn new_sms_on_sim(&self, record: i32) {
+        self.push(Cb::SmsOnSim(record));
     }
 }
 
-/// A modem with DMS, NAS and UIM, answering the start-up requests.
+/// A modem with DMS, NAS, UIM and WMS, answering the start-up requests.
 pub struct Modem {
     pub dms: Rc<MockSvc>,
     pub nas: Rc<MockSvc>,
     pub uim: Rc<MockSvc>,
+    pub wms: Rc<MockSvc>,
 }
 
 impl Modem {
@@ -203,7 +233,10 @@ impl Modem {
             dms: MockSvc::new(0x10),
             nas: MockSvc::new(0x11),
             uim: MockSvc::new(0x12),
+            wms: MockSvc::new(0x13),
         };
+        m.wms.reply(wms::msg::EVENT_REPORT, ok(&[]));
+        m.wms.reply(wms::msg::SET_ROUTES, ok(&[]));
         m.dms.reply(dms::msg::EVENT_REPORT, ok(&[]));
         let mut rev = vec![0x01, 11, 0];
         rev.extend_from_slice(b"MPSS.TEST.1");
@@ -231,6 +264,7 @@ impl Modem {
             dms: dms::Dms::new(c(&self.dms)),
             nas: nas::Nas::new(c(&self.nas)),
             uim: uim::Uim::new(c(&self.uim)),
+            wms: wms::Wms::new(c(&self.wms)),
         }
     }
 

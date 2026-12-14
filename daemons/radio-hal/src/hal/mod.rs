@@ -67,6 +67,7 @@ pub struct Indications {
     modem: Mutex<Option<Strong<dyn mdm::IRadioModemIndication::IRadioModemIndication>>>,
     sim: Mutex<Option<Strong<dyn sim::IRadioSimIndication::IRadioSimIndication>>>,
     network: Mutex<Option<Strong<dyn net::IRadioNetworkIndication::IRadioNetworkIndication>>>,
+    messaging: Mutex<Option<Strong<dyn msg::IRadioMessagingIndication::IRadioMessagingIndication>>>,
 }
 
 const UNSOLICITED: RadioIndicationType = RadioIndicationType::UNSOLICITED;
@@ -107,13 +108,40 @@ impl Callbacks for Indications {
             );
         }
     }
+
+    // Each MT message is acked by Android (acknowledgeLastIncomingGsmSms):
+    // UNSOLICITED_ACK_EXP would add a wakelock handshake the HAL doesn't
+    // keep, so plain UNSOLICITED, as above.
+    fn new_sms(&self, pdu: &[u8]) -> bool {
+        let Some(i) = get(&self.messaging) else {
+            return false;
+        };
+        i.r#newSms(UNSOLICITED, pdu)
+            .map_err(|e| warn!("newSms: {e:?}"))
+            .is_ok()
+    }
+
+    fn new_sms_status_report(&self, pdu: &[u8]) -> bool {
+        let Some(i) = get(&self.messaging) else {
+            return false;
+        };
+        i.r#newSmsStatusReport(UNSOLICITED, pdu)
+            .map_err(|e| warn!("newSmsStatusReport: {e:?}"))
+            .is_ok()
+    }
+
+    fn new_sms_on_sim(&self, record: i32) {
+        if let Some(i) = get(&self.messaging) {
+            check("newSmsOnSim", i.r#newSmsOnSim(UNSOLICITED, record));
+        }
+    }
 }
 
 macro_rules! service {
     ($(#[$doc:meta])* $name:ident, $resp:ty) => {
         $(#[$doc])*
         pub struct $name {
-            // The stubs (data, messaging, voice) use neither.
+            // The stubs (data, voice) use neither.
             #[allow(dead_code)]
             slot: Arc<Slot>,
             #[allow(dead_code)]
@@ -173,7 +201,8 @@ service!(
     dyn data::IRadioDataResponse::IRadioDataResponse
 );
 service!(
-    /// `IRadioMessaging/slot1`: a stub until SMS (M9b).
+    /// `IRadioMessaging/slot1`: GSM SMS over WMS; CDMA and IMS SMS
+    /// unsupported.
     RadioMessaging,
     dyn msg::IRadioMessagingResponse::IRadioMessagingResponse
 );

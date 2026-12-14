@@ -19,7 +19,19 @@ pub mod msg {
     pub const EVENT_REPORT: u16 = 0x0001;
     pub const RAW_SEND: u16 = 0x0020;
     pub const RAW_READ: u16 = 0x0022;
+    pub const MODIFY_TAG: u16 = 0x0023;
+    pub const DELETE: u16 = 0x0024;
+    pub const SET_ROUTES: u16 = 0x0032;
+    pub const GET_ROUTES: u16 = 0x0033;
+    /// Get and Set SMSC Address aren't in libqmi's JSON (it has only the
+    /// SMSC Address indication, 0x0046); ids and layouts from oFono's
+    /// `drivers/qmimodem/wms.h`.
+    pub const GET_SMSC_ADDRESS: u16 = 0x0034;
+    pub const SET_SMSC_ADDRESS: u16 = 0x0035;
     pub const SEND_ACK: u16 = 0x0037;
+    pub const SET_BROADCAST_ACTIVATION: u16 = 0x003c;
+    pub const SET_BROADCAST_CONFIG: u16 = 0x003d;
+    pub const GET_BROADCAST_CONFIG: u16 = 0x003e;
 }
 
 /// `QmiWmsMessageFormat`.
@@ -35,6 +47,40 @@ pub mod format {
 pub mod storage {
     pub const UIM: u8 = 0;
     pub const NV: u8 = 1;
+    pub const NONE: u8 = 0xff;
+}
+
+/// `QmiWmsMessageType` (routes).
+pub mod message_type {
+    pub const POINT_TO_POINT: u8 = 0;
+}
+
+/// `QmiWmsMessageClass` (routes).
+pub mod message_class {
+    pub const CLASS_0: u8 = 0;
+    pub const CLASS_1: u8 = 1;
+    pub const CLASS_2: u8 = 2;
+    pub const CLASS_3: u8 = 3;
+    pub const NONE: u8 = 4;
+    pub const CDMA: u8 = 5;
+}
+
+/// `QmiWmsReceiptAction`: what the modem does with an MT message of a
+/// route.
+pub mod receipt_action {
+    pub const DISCARD: u8 = 0;
+    /// Store in the route's storage, then Event Report TLV 0x10.
+    pub const STORE_AND_NOTIFY: u8 = 1;
+    /// Event Report TLV 0x11; the client sends [`super::msg::SEND_ACK`].
+    pub const TRANSFER_ONLY: u8 = 2;
+    /// Event Report TLV 0x11; the modem acks by itself.
+    pub const TRANSFER_AND_ACK: u8 = 3;
+}
+
+/// `QmiWmsTransferIndication` (Set Routes TLV 0x10).
+pub mod transfer_indication {
+    /// Status reports go to the client like MT messages.
+    pub const CLIENT: u8 = 1;
 }
 
 /// `QmiWmsMessageMode`.
@@ -281,6 +327,216 @@ impl SendAck {
     }
 }
 
+/// One entry of the route list (Set Routes / Get Routes TLV 0x01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// [`message_type`].
+    pub message_type: u8,
+    /// [`message_class`].
+    pub message_class: u8,
+    /// [`storage`].
+    pub storage: u8,
+    /// [`receipt_action`].
+    pub receipt_action: u8,
+}
+
+/// Set Routes request: the route list, and TLV 0x10 when status reports
+/// are to reach the client ([`transfer_indication::CLIENT`]).
+pub fn set_routes_request(routes: &[Route], status_reports_to_client: bool) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put_with(0x01, |out| {
+        let n = u16::try_from(routes.len()).map_err(|_| crate::EncodeError::TooManyElements {
+            len: routes.len(),
+            max: 65535,
+        })?;
+        out.extend_from_slice(&n.to_le_bytes());
+        for r in routes {
+            out.extend_from_slice(&[r.message_type, r.message_class, r.storage, r.receipt_action]);
+        }
+        Ok(())
+    });
+    if status_reports_to_client {
+        w.put(0x10, &transfer_indication::CLIENT);
+    }
+    w.finish().expect("a short route list")
+}
+
+/// Get Routes response.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Routes {
+    pub routes: Vec<Route>,
+    /// TLV 0x10, [`transfer_indication`].
+    pub transfer_status_report: Option<u8>,
+}
+
+impl Routes {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        let routes = m
+            .decode_tlv(0x01, |r| {
+                let n: u16 = r.read()?;
+                (0..n)
+                    .map(|_| {
+                        Ok(Route {
+                            message_type: r.read()?,
+                            message_class: r.read()?,
+                            storage: r.read()?,
+                            receipt_action: r.read()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, DecodeError>>()
+            })?
+            .unwrap_or_default();
+        Ok(Routes {
+            routes,
+            transfer_status_report: m.get(0x10)?,
+        })
+    }
+}
+
+/// The SMSC address (Get SMSC Address TLV 0x01): the TS 24.008 type of
+/// number as three decimal digits ("145" international, "129" unknown)
+/// and the digits as ASCII, maybe with a leading '+'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmscAddress {
+    pub type_of_address: String,
+    pub digits: Sensitive<String>,
+}
+
+impl SmscAddress {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        m.decode_tlv(0x01, |r| {
+            let ty = String::from_utf8_lossy(r.bytes(3)?).into_owned();
+            let digits = String::from_utf8_lossy(r.prefixed_bytes(LenPrefix::U8)?).into_owned();
+            Ok(SmscAddress {
+                type_of_address: ty.trim_end_matches('\0').to_string(),
+                digits: Sensitive::new(digits),
+            })
+        })?
+        .ok_or(DecodeError::MissingTlv(0x01))
+    }
+}
+
+/// Set SMSC Address request: TLV 0x01 the address (ASCII digits, maybe
+/// '+' first), TLV 0x10 the type of address ("145", "129"), both plain
+/// strings filling their TLV.
+pub fn set_smsc_address_request(digits: &str, type_of_address: Option<&str>) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put_str(0x01, digits);
+    if let Some(t) = type_of_address {
+        w.put_str(0x10, t);
+    }
+    w.finish().expect("a short address")
+}
+
+/// Delete request: the storage, optionally one index, a tag (all
+/// messages with that tag) and the message mode.
+pub fn delete_request(
+    storage: u8,
+    index: Option<u32>,
+    tag: Option<u8>,
+    mode: Option<u8>,
+) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put(0x01, &storage);
+    if let Some(i) = index {
+        w.put(0x10, &i);
+    }
+    if let Some(t) = tag {
+        w.put(0x11, &t);
+    }
+    if let Some(m) = mode {
+        w.put(0x12, &m);
+    }
+    w.finish().expect("small fixed-size TLVs")
+}
+
+/// Modify Tag request: marks a stored message ([`tag`]).
+pub fn modify_tag_request(storage: u8, index: u32, new_tag: u8, mode: Option<u8>) -> Vec<u8> {
+    let mut w = TlvWriter::new();
+    w.put_with(0x01, |out| {
+        out.push(storage);
+        out.extend_from_slice(&index.to_le_bytes());
+        out.push(new_tag);
+        Ok(())
+    });
+    if let Some(m) = mode {
+        w.put(0x10, &m);
+    }
+    w.finish().expect("small fixed-size TLVs")
+}
+
+/// A cell broadcast message id range (3GPP TS 23.041 message
+/// identifiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BroadcastChannel {
+    pub start: u16,
+    pub end: u16,
+    pub selected: bool,
+}
+
+fn put_channels(out: &mut Vec<u8>, ch: &[BroadcastChannel]) -> Result<(), crate::EncodeError> {
+    let n = u16::try_from(ch.len()).map_err(|_| crate::EncodeError::TooManyElements {
+        len: ch.len(),
+        max: 65535,
+    })?;
+    out.extend_from_slice(&n.to_le_bytes());
+    for c in ch {
+        out.extend_from_slice(&c.start.to_le_bytes());
+        out.extend_from_slice(&c.end.to_le_bytes());
+        out.push(c.selected as u8);
+    }
+    Ok(())
+}
+
+/// Set Broadcast Config request ([`mode`], channels).
+pub fn set_broadcast_config_request(
+    mode: u8,
+    channels: &[BroadcastChannel],
+) -> Result<Vec<u8>, crate::EncodeError> {
+    let mut w = TlvWriter::new();
+    w.put(0x01, &mode);
+    w.put_with(0x10, |out| put_channels(out, channels));
+    w.finish()
+}
+
+/// Set Broadcast Activation request.
+pub fn set_broadcast_activation_request(mode: u8, activate: bool) -> Vec<u8> {
+    TlvWriter::new()
+        .put(0x01, &[mode, activate as u8])
+        .finish()
+        .expect("two bytes")
+}
+
+/// Get Broadcast Config response, TLV 0x10.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BroadcastConfig {
+    pub activated: bool,
+    pub channels: Vec<BroadcastChannel>,
+}
+
+impl BroadcastConfig {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        Ok(m.decode_tlv(0x10, |r| {
+            let activated: bool = r.read()?;
+            let n: u16 = r.read()?;
+            let channels = (0..n)
+                .map(|_| {
+                    Ok(BroadcastChannel {
+                        start: r.read()?,
+                        end: r.read()?,
+                        selected: r.read()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, DecodeError>>()?;
+            Ok(BroadcastConfig {
+                activated,
+                channels,
+            })
+        })?
+        .unwrap_or_default())
+    }
+}
+
 typed_client!(
     /// WMS client. [`msg::EVENT_REPORT`] indications (parse with
     /// [`EventReport::parse`]) arrive on the underlying [`crate::Client`]
@@ -336,6 +592,98 @@ impl<T: Transport> Wms<T> {
     pub fn send_ack(&mut self, ack: &SendAck, timeout: Duration) -> Result<(), Error> {
         self.client.call(msg::SEND_ACK, &ack.encode(), timeout)?;
         Ok(())
+    }
+
+    pub fn set_routes(
+        &mut self,
+        routes: &[Route],
+        status_reports_to_client: bool,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::SET_ROUTES,
+            &set_routes_request(routes, status_reports_to_client),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn routes(&mut self, timeout: Duration) -> Result<Routes, Error> {
+        let m = self.client.call(msg::GET_ROUTES, &[], timeout)?;
+        Ok(Routes::parse(&m)?)
+    }
+
+    pub fn smsc_address(&mut self, timeout: Duration) -> Result<SmscAddress, Error> {
+        let m = self.client.call(msg::GET_SMSC_ADDRESS, &[], timeout)?;
+        Ok(SmscAddress::parse(&m)?)
+    }
+
+    pub fn set_smsc_address(
+        &mut self,
+        digits: &str,
+        type_of_address: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::SET_SMSC_ADDRESS,
+            &set_smsc_address_request(digits, type_of_address),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    /// Deletes one stored message.
+    pub fn delete(
+        &mut self,
+        storage: u8,
+        index: u32,
+        mode: Option<u8>,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::DELETE,
+            &delete_request(storage, Some(index), None, mode),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_broadcast_config(
+        &mut self,
+        mode: u8,
+        channels: &[BroadcastChannel],
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::SET_BROADCAST_CONFIG,
+            &set_broadcast_config_request(mode, channels)?,
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_broadcast_activation(
+        &mut self,
+        mode: u8,
+        activate: bool,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.client.call(
+            msg::SET_BROADCAST_ACTIVATION,
+            &set_broadcast_activation_request(mode, activate),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn broadcast_config(
+        &mut self,
+        mode: u8,
+        timeout: Duration,
+    ) -> Result<BroadcastConfig, Error> {
+        let req = TlvWriter::new().put(0x01, &mode).finish()?;
+        let m = self.client.call(msg::GET_BROADCAST_CONFIG, &req, timeout)?;
+        Ok(BroadcastConfig::parse(&m)?)
     }
 }
 
@@ -484,5 +832,95 @@ mod tests {
             sms_on_ims: None,
         };
         wms.send_ack(&ack, T).unwrap();
+    }
+
+    #[test]
+    fn routes_bytes_and_parse() {
+        let routes = [
+            Route {
+                message_type: message_type::POINT_TO_POINT,
+                message_class: message_class::CLASS_0,
+                storage: storage::NONE,
+                receipt_action: receipt_action::TRANSFER_ONLY,
+            },
+            Route {
+                message_type: message_type::POINT_TO_POINT,
+                message_class: message_class::CLASS_2,
+                storage: storage::UIM,
+                receipt_action: receipt_action::STORE_AND_NOTIFY,
+            },
+        ];
+        let req = set_routes_request(&routes, true);
+        assert_eq!(
+            req,
+            [
+                0x01, 10, 0, 2, 0, 0, 0, 0xff, 2, 0, 2, 0, 1, //
+                0x10, 1, 0, 1,
+            ]
+        );
+        let m = parsed(MessageType::Response, msg::GET_ROUTES, &req);
+        let r = Routes::parse(&m).unwrap();
+        assert_eq!(r.routes, routes);
+        assert_eq!(r.transfer_status_report, Some(transfer_indication::CLIENT));
+    }
+
+    #[test]
+    fn smsc_address_get_and_set() {
+        // Made-up number.
+        let mut t = vec![0x01, 3 + 1 + 12, 0];
+        t.extend_from_slice(b"145");
+        t.push(12);
+        t.extend_from_slice(b"+31600000000");
+        let m = parsed(MessageType::Response, msg::GET_SMSC_ADDRESS, &t);
+        let a = SmscAddress::parse(&m).unwrap();
+        assert_eq!(a.type_of_address, "145");
+        assert_eq!(a.digits.expose(), "+31600000000");
+        assert!(!format!("{a:?}").contains("316"));
+        assert_eq!(
+            set_smsc_address_request("+3160", Some("145")),
+            [0x01, 5, 0, b'+', b'3', b'1', b'6', b'0', 0x10, 3, 0, b'1', b'4', b'5']
+        );
+        assert_eq!(
+            set_smsc_address_request("0612", None),
+            [0x01, 4, 0, b'0', b'6', b'1', b'2']
+        );
+    }
+
+    #[test]
+    fn delete_tag_and_broadcast_bytes() {
+        assert_eq!(
+            delete_request(storage::NV, Some(3), None, Some(mode::GSM_WCDMA)),
+            [0x01, 1, 0, 1, 0x10, 4, 0, 3, 0, 0, 0, 0x12, 1, 0, 1]
+        );
+        assert_eq!(
+            modify_tag_request(storage::UIM, 2, tag::MT_READ, None),
+            [0x01, 6, 0, 0, 2, 0, 0, 0, 0]
+        );
+        let ch = [BroadcastChannel {
+            start: 4370,
+            end: 4383,
+            selected: true,
+        }];
+        let req = set_broadcast_config_request(mode::GSM_WCDMA, &ch).unwrap();
+        assert_eq!(
+            req,
+            [0x01, 1, 0, 1, 0x10, 7, 0, 1, 0, 0x12, 0x11, 0x1f, 0x11, 1]
+        );
+        assert_eq!(
+            set_broadcast_activation_request(mode::GSM_WCDMA, true),
+            [0x01, 2, 0, 1, 1]
+        );
+        let m = parsed(
+            MessageType::Response,
+            msg::GET_BROADCAST_CONFIG,
+            &[0x10, 8, 0, 1, 1, 0, 0x12, 0x11, 0x1f, 0x11, 1],
+        );
+        assert_eq!(
+            BroadcastConfig::parse(&m).unwrap(),
+            BroadcastConfig {
+                activated: true,
+                channels: ch.to_vec()
+            }
+        );
     }
 }

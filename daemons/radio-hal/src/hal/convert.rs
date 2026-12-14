@@ -8,10 +8,11 @@
 // The CDMA and EVDO fields are deprecated but still in the parcelables.
 #![allow(deprecated)]
 
-use super::{base, cfg, mdm, net, sim};
+use super::{base, cfg, mdm, msg, net, sim};
 use crate::radio::SlotStatus;
 use ril_core::aidl as m;
 use ril_core::aidl::VALUE_UNAVAILABLE as U;
+use ril_core::sms;
 
 pub fn radio_state(s: m::RadioState) -> mdm::RadioState::RadioState {
     mdm::RadioState::RadioState(s as i32)
@@ -242,5 +243,37 @@ pub fn threshold_info(
         ran: i.r#ran.0,
         thresholds: i.r#thresholds.clone(),
         enabled: i.r#isEnabled,
+    }
+}
+
+pub fn gsm_broadcast_from(
+    c: &msg::GsmBroadcastSmsConfigInfo::GsmBroadcastSmsConfigInfo,
+) -> sms::GsmBroadcastConfig {
+    sms::GsmBroadcastConfig {
+        from_service_id: c.r#fromServiceId,
+        to_service_id: c.r#toServiceId,
+        from_code_scheme: c.r#fromCodeScheme,
+        to_code_scheme: c.r#toCodeScheme,
+        selected: c.r#selected,
+    }
+}
+
+pub fn gsm_broadcast(
+    c: &sms::GsmBroadcastConfig,
+) -> msg::GsmBroadcastSmsConfigInfo::GsmBroadcastSmsConfigInfo {
+    msg::GsmBroadcastSmsConfigInfo::GsmBroadcastSmsConfigInfo {
+        r#fromServiceId: c.from_service_id,
+        r#toServiceId: c.to_service_id,
+        r#fromCodeScheme: c.from_code_scheme,
+        r#toCodeScheme: c.to_code_scheme,
+        r#selected: c.selected,
+    }
+}
+
+pub fn send_sms_result(r: &sms::SendResult) -> msg::SendSmsResult::SendSmsResult {
+    msg::SendSmsResult::SendSmsResult {
+        r#messageRef: r.message_ref,
+        r#ackPDU: String::new(),
+        r#errorCode: r.error_code,
     }
 }

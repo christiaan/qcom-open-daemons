@@ -17,7 +17,8 @@ the radio HAL's state: QMI mapped to Android's radio AIDL types
 (doha_android#193), with SIM file reads, PIN requests and operator names
 (doha_android#200; how the AIDL service will use it is in its README), and
 `daemons/radio-hal`, the clean-room radio AIDL HAL built on ril-core
-(SIM and signal; data, SMS and voice are stubs; doha_android#222), and
+(SIM and signal, doha_android#222; SMS, doha_android#228; data and
+voice are stubs), and
 `crates/gnss-core`, the GNSS HAL's state: QMI LOC sessions and reports
 mapped to Android's GNSS AIDL types (doha_android#196; same kind of
 README), with `daemons/gnss-hal`, the clean-room GNSS AIDL HAL on it

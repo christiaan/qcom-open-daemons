@@ -443,6 +443,98 @@ impl RadioNetwork {
     }
 }
 
+// ----- IRadioMessaging -----
+
+impl RadioMessaging {
+    pub(super) fn h_setResponseFunctions(
+        &self,
+        r: &Resp<dyn msg::IRadioMessagingResponse::IRadioMessagingResponse>,
+        i: &Resp<dyn msg::IRadioMessagingIndication::IRadioMessagingIndication>,
+    ) -> binder::Result<()> {
+        set(&self.resp, r.clone());
+        set(&self.ind.messaging, i.clone());
+        Ok(())
+    }
+
+    fn send(
+        &self,
+        m: &msg::GsmSmsMessage::GsmSmsMessage,
+    ) -> (i32, msg::SendSmsResult::SendSmsResult) {
+        let (e, res) = self.slot.with(|r| r.send_sms(&m.r#smscPdu, &m.r#pdu));
+        (e, convert::send_sms_result(&res))
+    }
+
+    pub(super) fn h_sendSms(
+        &self,
+        serial: i32,
+        m: &msg::GsmSmsMessage::GsmSmsMessage,
+    ) -> binder::Result<()> {
+        let (e, res) = self.send(m);
+        self.respond(|r| r.r#sendSmsResponse(&info(serial, e), &res))
+    }
+
+    pub(super) fn h_sendSmsExpectMore(
+        &self,
+        serial: i32,
+        m: &msg::GsmSmsMessage::GsmSmsMessage,
+    ) -> binder::Result<()> {
+        let (e, res) = self.send(m);
+        self.respond(|r| r.r#sendSmsExpectMoreResponse(&info(serial, e), &res))
+    }
+
+    pub(super) fn h_acknowledgeLastIncomingGsmSms(
+        &self,
+        serial: i32,
+        success: bool,
+        cause: msg::SmsAcknowledgeFailCause::SmsAcknowledgeFailCause,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.ack_gsm_sms(success, cause.0));
+        self.respond(|r| r.r#acknowledgeLastIncomingGsmSmsResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_getSmscAddress(&self, serial: i32) -> binder::Result<()> {
+        let (e, a) = match self.slot.with(|r| r.smsc_address()) {
+            Ok(a) => (error::NONE, a.into_inner()),
+            Err(e) => (e, String::new()),
+        };
+        self.respond(|r| r.r#getSmscAddressResponse(&info(serial, e), &a))
+    }
+
+    pub(super) fn h_setSmscAddress(&self, serial: i32, smsc: &str) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.set_smsc_address(smsc));
+        self.respond(|r| r.r#setSmscAddressResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_setGsmBroadcastConfig(
+        &self,
+        serial: i32,
+        cfg: &[msg::GsmBroadcastSmsConfigInfo::GsmBroadcastSmsConfigInfo],
+    ) -> binder::Result<()> {
+        let cfg: Vec<_> = cfg.iter().map(convert::gsm_broadcast_from).collect();
+        let e = self.slot.with(|r| r.set_gsm_broadcast_config(&cfg));
+        self.respond(|r| r.r#setGsmBroadcastConfigResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_setGsmBroadcastActivation(
+        &self,
+        serial: i32,
+        activate: bool,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.set_gsm_broadcast_activation(activate));
+        self.respond(|r| r.r#setGsmBroadcastActivationResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_getGsmBroadcastConfig(&self, serial: i32) -> binder::Result<()> {
+        let cfg: Vec<_> = self
+            .slot
+            .with(|r| r.gsm_broadcast_config())
+            .iter()
+            .map(convert::gsm_broadcast)
+            .collect();
+        self.respond(|r| r.r#getGsmBroadcastConfigResponse(&info(serial, error::NONE), &cfg))
+    }
+}
+
 // ----- stubs: only the callbacks are kept -----
 
 impl RadioData {
@@ -450,17 +542,6 @@ impl RadioData {
         &self,
         r: &Resp<dyn data::IRadioDataResponse::IRadioDataResponse>,
         _i: &Resp<dyn data::IRadioDataIndication::IRadioDataIndication>,
-    ) -> binder::Result<()> {
-        set(&self.resp, r.clone());
-        Ok(())
-    }
-}
-
-impl RadioMessaging {
-    pub(super) fn h_setResponseFunctions(
-        &self,
-        r: &Resp<dyn msg::IRadioMessagingResponse::IRadioMessagingResponse>,
-        _i: &Resp<dyn msg::IRadioMessagingIndication::IRadioMessagingIndication>,
     ) -> binder::Result<()> {
         set(&self.resp, r.clone());
         Ok(())

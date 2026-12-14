@@ -25,6 +25,10 @@
 //!    `plan` gives the QMI request or the `RadioError` to answer at once,
 //!    `result` maps the response.
 //!
+//! 5. [`sms`] maps `IRadioMessaging` to QMI WMS: the routes to set, the
+//!    Raw Send PDU and its answer, MT message kinds, ack causes, SMSC
+//!    address and cell broadcast ranges.
+//!
 //! The mapping modules ([`modem`], [`sim`], [`network`], [`files`],
 //! [`text`]) can also be used on their own.
 //!
@@ -52,6 +56,7 @@ pub mod modem;
 pub mod network;
 pub mod pin;
 pub mod sim;
+pub mod sms;
 pub mod startup;
 mod state;
 pub mod text;

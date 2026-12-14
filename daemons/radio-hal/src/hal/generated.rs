@@ -465,7 +465,7 @@ impl android_hardware_radio_messaging::aidl::android::hardware::radio::messaging
         self.respond(|r| r.r#acknowledgeLastIncomingCdmaSmsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#acknowledgeLastIncomingGsmSms(&self, _arg_serial: i32, _arg_success: bool, _arg_cause: android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::SmsAcknowledgeFailCause::SmsAcknowledgeFailCause) -> binder::Result<()> {
-        self.respond(|r| r.r#acknowledgeLastIncomingGsmSmsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_acknowledgeLastIncomingGsmSms(_arg_serial, _arg_success, _arg_cause)
     }
     fn r#deleteSmsOnRuim(&self, _arg_serial: i32, _arg_index: i32) -> binder::Result<()> {
         self.respond(|r| r.r#deleteSmsOnRuimResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -477,13 +477,13 @@ impl android_hardware_radio_messaging::aidl::android::hardware::radio::messaging
         self.respond(|r| r.r#getCdmaBroadcastConfigResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &[]))
     }
     fn r#getGsmBroadcastConfig(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#getGsmBroadcastConfigResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &[]))
+        self.h_getGsmBroadcastConfig(_arg_serial)
     }
     fn r#getSmscAddress(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#getSmscAddressResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), ""))
+        self.h_getSmscAddress(_arg_serial)
     }
     fn r#reportSmsMemoryStatus(&self, _arg_serial: i32, _arg_available: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#reportSmsMemoryStatusResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.respond(|r| r.r#reportSmsMemoryStatusResponse(&info(_arg_serial, error::NONE)))
     }
     fn r#responseAcknowledgement(&self) -> binder::Result<()> {
         Ok(())
@@ -498,10 +498,10 @@ impl android_hardware_radio_messaging::aidl::android::hardware::radio::messaging
         self.respond(|r| r.r#sendImsSmsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
     }
     fn r#sendSms(&self, _arg_serial: i32, _arg_message: &android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::GsmSmsMessage::GsmSmsMessage) -> binder::Result<()> {
-        self.respond(|r| r.r#sendSmsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
+        self.h_sendSms(_arg_serial, _arg_message)
     }
     fn r#sendSmsExpectMore(&self, _arg_serial: i32, _arg_message: &android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::GsmSmsMessage::GsmSmsMessage) -> binder::Result<()> {
-        self.respond(|r| r.r#sendSmsExpectMoreResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
+        self.h_sendSmsExpectMore(_arg_serial, _arg_message)
     }
     fn r#setCdmaBroadcastActivation(&self, _arg_serial: i32, _arg_activate: bool) -> binder::Result<()> {
         self.respond(|r| r.r#setCdmaBroadcastActivationResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
@@ -510,16 +510,16 @@ impl android_hardware_radio_messaging::aidl::android::hardware::radio::messaging
         self.respond(|r| r.r#setCdmaBroadcastConfigResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#setGsmBroadcastActivation(&self, _arg_serial: i32, _arg_activate: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#setGsmBroadcastActivationResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setGsmBroadcastActivation(_arg_serial, _arg_activate)
     }
     fn r#setGsmBroadcastConfig(&self, _arg_serial: i32, _arg_configInfo: &[android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::GsmBroadcastSmsConfigInfo::GsmBroadcastSmsConfigInfo]) -> binder::Result<()> {
-        self.respond(|r| r.r#setGsmBroadcastConfigResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setGsmBroadcastConfig(_arg_serial, _arg_configInfo)
     }
     fn r#setResponseFunctions(&self, _arg_radioMessagingResponse: &binder::Strong<dyn android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::IRadioMessagingResponse::IRadioMessagingResponse>, _arg_radioMessagingIndication: &binder::Strong<dyn android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::IRadioMessagingIndication::IRadioMessagingIndication>) -> binder::Result<()> {
         self.h_setResponseFunctions(_arg_radioMessagingResponse, _arg_radioMessagingIndication)
     }
     fn r#setSmscAddress(&self, _arg_serial: i32, _arg_smsc: &str) -> binder::Result<()> {
-        self.respond(|r| r.r#setSmscAddressResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setSmscAddress(_arg_serial, _arg_smsc)
     }
     fn r#writeSmsToRuim(&self, _arg_serial: i32, _arg_cdmaSms: &android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::CdmaSmsWriteArgs::CdmaSmsWriteArgs) -> binder::Result<()> {
         self.respond(|r| r.r#writeSmsToRuimResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0))

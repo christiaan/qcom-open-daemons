@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The slot shared between binder threads and the modem thread, and the
-//! modem thread's loop: wait for DMS, NAS and UIM on QRTR, attach, read
+//! modem thread's loop: wait for DMS, NAS, UIM and WMS on QRTR, attach, read
 //! indications as they arrive, detach and start over when the modem's
 //! services leave.
 
 use crate::radio::{Callbacks, Clients, Radio, Svc};
-use qmi::{dms, nas, uim};
+use qmi::{dms, nas, uim, wms};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, MutexGuard};
@@ -69,7 +69,7 @@ impl<C: Callbacks + Send> Shared<C> {
         loop {
             let clients = connect();
             self.with(|r| r.attach(clients));
-            info!("attached to the modem's DMS, NAS and UIM services");
+            info!("attached to the modem's DMS, NAS, UIM and WMS services");
             self.serve();
             self.with(|r| r.detach());
             warn!("modem services gone; waiting for them to come back");
@@ -148,7 +148,7 @@ impl<C: Callbacks + Send> Shared<C> {
     }
 }
 
-/// Waits until DMS, NAS and UIM are all published and connects to them.
+/// Waits until DMS, NAS, UIM and WMS are all published and connects to them.
 fn connect() -> Clients<qrtr::Socket> {
     let mut logged = false;
     loop {
@@ -157,6 +157,7 @@ fn connect() -> Clients<qrtr::Socket> {
                 dms: dms::Dms::connect(SERVICE_WAIT)?,
                 nas: nas::Nas::connect(SERVICE_WAIT)?,
                 uim: uim::Uim::connect(SERVICE_WAIT)?,
+                wms: wms::Wms::connect(SERVICE_WAIT)?,
             })
         })();
         match c {

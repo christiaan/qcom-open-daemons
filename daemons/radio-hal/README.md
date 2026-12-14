@@ -2,8 +2,8 @@
 
 A clean-room radio HAL for Android 17: the `android.hardware.radio.*`
 AIDL interfaces (version 5) for one SIM slot, over the modem's QMI DMS,
-NAS and UIM services on QRTR. M9a of doha_android's RIL plan (SIM and
-signal; doha_android#222). Built on `crates/ril-core` (the model) and
+NAS, UIM and WMS services on QRTR. M9a and M9b of doha_android's RIL
+plan (SIM and signal, doha_android#222; SMS, doha_android#228). Built on `crates/ril-core` (the model) and
 `crates/qmi` (the clients). Written from AOSP's AIDL files, libqmi's QMI
 definitions and the specifications ril-core cites; no RIL code was used.
 
@@ -16,7 +16,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 | `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
 | `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`; `networkStateChanged`, `currentSignalStrength` |
 | `IRadioData/slot1` | stub: **`setupDataCall` always fails** (`REQUEST_NOT_SUPPORTED`), `getDataCallList` is empty. Mobile data is off by construction until M9d. |
-| `IRadioMessaging/slot1` | stub (SMS is M9b) |
+| `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioVoice/slot1` | stub; `getCurrentCalls` is empty (Android polls it). No emergency calls. |
 
 `IRadioIms` and `ISap` are optional for Android's `RIL.java` and not
@@ -29,6 +29,27 @@ need nothing from the modem (`setIndicationFilter`, `setCellInfoListRate`,
 empty lists (cell info, hardware config). Nothing is left unanswered, so
 no request of Android's waits for a timeout.
 
+## SMS (#228)
+
+At attach the HAL turns on WMS's new-message indications and sets the
+routes (ril-core's `sms`): MT point-to-point messages of classes 0, 1, 3
+and none are passed through ("transfer only") and status reports go to
+the client too. Each becomes `newSms` (SMS-DELIVER) or
+`newSmsStatusReport` (TP-MTI 2) with the PDU as WMS gives it, SMSC
+address first, which is what the AIDL asks for; the modem waits for the
+ack, sent as WMS Send Ack when Android calls
+`acknowledgeLastIncomingGsmSms` (failure: RP 22/TP 0xD3 for memory full,
+else RP 111/TP 0xFF). A message Android can't take (no messaging
+callback yet) is refused at once so that the SMSC retries. Class 2 is
+stored on the SIM (`newSmsOnSim`, the WMS index + 1, unverified). If the
+modem refuses these routes, classes 0 and 1 are stored in NV and the
+HAL reads, forwards and deletes each one (the modem acked it already).
+The log shows kinds, lengths, message refs, transaction ids and causes,
+never a PDU, number or text. Untested on the phone: the PDU layout of
+Raw Send and of MT messages (SMSC first, as ModemManager handles them),
+whether doha's modem accepts the transfer routes, and whether Dutch
+networks deliver SMS outside IMS at all.
+
 ## Layout
 
 - `src/radio.rs`: the slot. Owns the QMI clients and ril-core's
@@ -38,12 +59,13 @@ no request of Android's waits for a timeout.
   answers the requests with ril-core's mirror types and `RadioError`
   values. Unsolicited changes go to the `Callbacks` trait. Host-tested
   against a mock modem (`src/testutil.rs`).
-- `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS
-  and UIM on QRTR, attaches, polls the three sockets and applies what
+- `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS,
+  UIM and WMS on QRTR, attaches, polls the four sockets and applies what
   arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the
   radio `UNAVAILABLE`) and waits again. Binder threads run requests on
   the slot under the same mutex (blocking QMI requests, 5 s timeout
-  each) and answer after releasing it.
+  each, 45 s for WMS Raw Send, which waits for the network) and answer
+  after releasing it.
 - `src/hal/` (Android only): binder glue. `generated.rs` implements every
   method of the seven interfaces; it is written by `gen/gen_hal.py` from
   AOSP's frozen AIDL dumps (`hardware/interfaces/radio/aidl/aidl_api/*/5`)
@@ -57,11 +79,12 @@ no request of Android's waits for a timeout.
   `handwritten.rs` holds the delegated `h_*` methods, `convert.rs` the
   mirror-to-binder conversions, `mod.rs` the services and `main`.
 
-Privacy: IMEI, IMSI, ICCID and SIM file contents only travel as
-`qmi::Sensitive` (its `Debug` hides them) until they are put into the
-binder parcel; nothing logs them. The log (tag `radio-hal-open`) has the
-firmware revision, radio state, card state and app count, and
-registration state and RAT.
+Privacy: IMEI, IMSI, ICCID, SIM file contents, SMS PDUs and the SMSC
+address only travel as `qmi::Sensitive` (its `Debug` hides them) or
+plain bytes that are wiped (Raw Send) until they are put into the binder
+parcel; nothing logs them. The log (tag `radio-hal-open`) has the
+firmware revision, radio state, card state and app count, registration
+state and RAT, and SMS kinds, lengths, message refs and causes.
 
 ## Tests
 
