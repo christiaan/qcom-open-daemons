@@ -17,8 +17,9 @@ the radio HAL's state: QMI mapped to Android's radio AIDL types
 (doha_android#193), with SIM file reads, PIN requests and operator names
 (doha_android#200; how the AIDL service will use it is in its README), and
 `daemons/radio-hal`, the clean-room radio AIDL HAL built on ril-core
-(SIM and signal, doha_android#222; SMS, doha_android#228; data and
-voice are stubs), and
+(SIM and signal, doha_android#222; SMS, doha_android#228; mobile data
+over WDS and rmnet behind a property that is off by default,
+doha_android#229; CS calls over QMI Voice, doha_android#267), and
 `crates/gnss-core`, the GNSS HAL's state: QMI LOC sessions and reports
 mapped to Android's GNSS AIDL types (doha_android#196; same kind of
 README), with `daemons/gnss-hal`, the clean-room GNSS AIDL HAL on it
@@ -56,7 +57,7 @@ tracker; the documents in doha-mainline carry what those issues found.
 ```
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, client, server)
-                  and typed clients for DMS, NAS, UIM, WMS and LOC
+                  and typed clients for DMS, NAS, UIM, WMS, Voice, WDS, WDA and LOC
                   (UIM: card status, file reads, PIN operations)
 crates/ril-core/  radio HAL state: QMI DMS, UIM and NAS mapped to Android's
                   IRadioModem/IRadioSim/IRadioNetwork types, SIM I/O and

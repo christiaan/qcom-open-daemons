@@ -22,6 +22,7 @@ doha_android#193 and #200; plan in doha_android's M9 research notes.
 | `supplyIccPin[2]ForApp`, `supplyIccPuk[2]ForApp`, `changeIccPin[2]ForApp`, `setFacilityLockForApp("SC")` | UIM Verify, Unblock, Change PIN, Set PIN Protection | `pin` |
 | (no Android request) primary GW subscription | UIM Change Provisioning Session when the card status shows no GW session on the card (`sim::provisioning_target`) | `sim` |
 | `iccOpenLogicalChannel`, `iccTransmitApdu{Logical,Basic}Channel`, `iccCloseLogicalChannel[WithSessionInfo]` | UIM Open Logical Channel, Send APDU, Logical Channel | `channel` |
+| `setupDataCall` plan (IP families per `PdpProtocolType`, auth bits), `SetupDataCallResult`, `DataCallFailCause` (doha_android#229) | WDS Start Network, Get Current Settings, call end reasons (verbose 3GPP cause as is, internal reasons by name, then the generic reason) | `data` |
 
 Mapping choices worth knowing:
 

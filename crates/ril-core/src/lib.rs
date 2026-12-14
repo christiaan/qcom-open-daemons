@@ -33,6 +33,10 @@
 //!    for hangup, the QMI call list as `Call`s and a table that tells when
 //!    `callStateChanged` is due.
 //!
+//! 7. [`data`] maps `IRadioData` to QMI WDS: the IP families and
+//!    authentication of a data profile, `SetupDataCallResult` from Get
+//!    Current Settings and WDS call end reasons as `DataCallFailCause`.
+//!
 //! The mapping modules ([`modem`], [`sim`], [`network`], [`files`],
 //! [`text`]) can also be used on their own.
 //!
@@ -54,6 +58,7 @@
 
 pub mod aidl;
 pub mod channel;
+pub mod data;
 pub mod files;
 pub mod iccio;
 pub mod modem;

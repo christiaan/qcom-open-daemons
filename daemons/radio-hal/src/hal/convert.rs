@@ -8,10 +8,11 @@
 // The CDMA and EVDO fields are deprecated but still in the parcelables.
 #![allow(deprecated)]
 
-use super::{base, cfg, mdm, msg, net, sim, voice};
+use super::{base, cfg, data, mdm, msg, net, sim, voice};
 use crate::radio::SlotStatus;
 use ril_core::aidl as m;
 use ril_core::aidl::VALUE_UNAVAILABLE as U;
+use ril_core::data as d;
 use ril_core::sms;
 use ril_core::voice as calls;
 
@@ -289,6 +290,48 @@ pub fn call(c: &calls::Call) -> voice::Call::Call {
         r#isVoice: true,
         r#number: c.number.expose().clone(),
         r#numberPresentation: c.number_presentation,
+        ..Default::default()
+    }
+}
+
+/// `DataProfileInfo` -> ril-core's profile (the fields a call uses).
+pub fn data_profile(p: &data::DataProfileInfo::DataProfileInfo) -> d::DataProfile {
+    d::DataProfile {
+        profile_id: p.r#profileId,
+        apn: p.r#apn.clone(),
+        protocol: p.r#protocol.0,
+        roaming_protocol: p.r#roamingProtocol.0,
+        auth_type: p.r#authType.0,
+        user: qmi::Sensitive::new(p.r#user.clone()),
+        password: qmi::Sensitive::new(p.r#password.clone()),
+        mtu_v4: p.r#mtuV4,
+        mtu_v6: p.r#mtuV6,
+    }
+}
+
+pub fn data_call_result(r: &d::DataCallResult) -> data::SetupDataCallResult::SetupDataCallResult {
+    data::SetupDataCallResult::SetupDataCallResult {
+        r#cause: data::DataCallFailCause::DataCallFailCause(r.cause),
+        r#suggestedRetryTime: r.suggested_retry_ms,
+        r#cid: r.cid,
+        r#active: r.active,
+        r#type: data::PdpProtocolType::PdpProtocolType(r.protocol),
+        r#ifname: r.ifname.clone(),
+        r#addresses: r
+            .addresses
+            .iter()
+            .map(|a| data::LinkAddress::LinkAddress {
+                r#address: a.clone(),
+                r#addressProperties: 0,
+                r#deprecationTime: i64::MAX,
+                r#expirationTime: i64::MAX,
+            })
+            .collect(),
+        r#dnses: r.dnses.clone(),
+        r#gateways: r.gateways.clone(),
+        r#pcscf: r.pcscf.clone(),
+        r#mtuV4: r.mtu_v4,
+        r#mtuV6: r.mtu_v6,
         ..Default::default()
     }
 }

@@ -5,8 +5,11 @@
 //! indications as they arrive, detach and start over when the modem's
 //! services leave.
 
-use crate::radio::{Callbacks, Clients, Radio, Svc};
-use qmi::{dms, nas, uim, voice, wms};
+use crate::data::DataPlatform;
+use crate::radio::{Callbacks, Clients, Radio, Svc, TIMEOUT};
+use crate::rmnet::{Links, Rtnl};
+use qmi::{dms, nas, uim, voice, wda, wds, wms};
+use ril_core::data::{DataCallResult, DataProfile};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, MutexGuard};
@@ -67,6 +70,30 @@ impl<C: Callbacks + Send> Shared<C> {
         self.with(|r| r.finish_send_sms(out))
     }
 
+    /// `setupDataCall`: as [`Shared::send_sms`], the lock is held for the
+    /// checks and the bookkeeping, not for Start Network's wait on the
+    /// network (up to `data::START_TIMEOUT` per family).
+    pub fn setup_data_call(&self, profile: &DataProfile) -> (i32, DataCallResult) {
+        let s = match self.with(|r| r.begin_setup_data_call(profile)) {
+            Ok(s) => s,
+            Err(r) => return crate::radio::refused(r),
+        };
+        let out = s.run();
+        self.with(|r| r.finish_setup_data_call(out))
+    }
+
+    /// `deactivateDataCall`: Stop Network and the link removal run
+    /// without the lock.
+    pub fn deactivate_data_call(&self, cid: i32) -> i32 {
+        match self.with(|r| r.begin_deactivate_data_call(cid)) {
+            Ok(t) => {
+                t.run();
+                crate::radio::error::NONE
+            }
+            Err(e) => e,
+        }
+    }
+
     fn wake(&self) {
         let one: u64 = 1;
         // SAFETY: writes 8 bytes from a valid u64.
@@ -106,9 +133,11 @@ impl<C: Callbacks + Send> Shared<C> {
             if fds.is_empty() {
                 return;
             }
+            let data_fds: Vec<RawFd> = self.lock().data_clients(|c| c.transport().as_raw_fd());
             let mut pfds: Vec<libc::pollfd> = fds
                 .iter()
                 .map(|&(_, fd)| fd)
+                .chain(data_fds.iter().copied())
                 .chain([self.wake.as_raw_fd()])
                 .map(|fd| libc::pollfd {
                     fd,
@@ -141,6 +170,9 @@ impl<C: Callbacks + Send> Shared<C> {
             if pfds.last().is_some_and(|p| p.revents != 0) {
                 self.clear_wake();
             }
+            let data_ready = pfds[fds.len()..fds.len() + data_fds.len()]
+                .iter()
+                .any(|p| p.revents != 0);
             let ready: Vec<Svc> = fds
                 .iter()
                 .zip(&pfds)
@@ -151,6 +183,9 @@ impl<C: Callbacks + Send> Shared<C> {
                 let mut r = self.lock();
                 for s in ready {
                     r.process(s);
+                }
+                if data_ready {
+                    r.process_data();
                 }
                 r.retry_power(Instant::now());
                 r.poll_mode(Instant::now());
@@ -189,5 +224,30 @@ fn connect() -> Clients<qrtr::Socket> {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+    }
+}
+
+/// The service's [`DataPlatform`]: system properties, WDS and WDA clients
+/// over QRTR, rmnet links over rtnetlink.
+#[derive(Default)]
+pub struct SysData {
+    links: Rtnl,
+}
+
+impl DataPlatform<qrtr::Socket> for SysData {
+    fn prop(&self, name: &str) -> Option<String> {
+        crate::data::system_property(name)
+    }
+
+    fn wds(&mut self) -> Result<wds::Wds<qrtr::Socket>, qmi::Error> {
+        wds::Wds::connect(TIMEOUT)
+    }
+
+    fn wda(&mut self) -> Result<wda::Wda<qrtr::Socket>, qmi::Error> {
+        wda::Wda::connect(TIMEOUT)
+    }
+
+    fn links(&mut self) -> &mut dyn Links {
+        &mut self.links
     }
 }

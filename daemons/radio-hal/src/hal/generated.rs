@@ -403,10 +403,10 @@ impl android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioDa
         self.respond(|r| r.r#cancelHandoverResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#deactivateDataCall(&self, _arg_serial: i32, _arg_cid: i32, _arg_reason: android_hardware_radio_data::aidl::android::hardware::radio::data::DataRequestReason::DataRequestReason) -> binder::Result<()> {
-        self.respond(|r| r.r#deactivateDataCallResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_deactivateDataCall(_arg_serial, _arg_cid, _arg_reason)
     }
     fn r#getDataCallList(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#getDataCallListResponse(&info(_arg_serial, error::NONE), &[]))
+        self.h_getDataCallList(_arg_serial)
     }
     fn r#getSlicingConfig(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#getSlicingConfigResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
@@ -418,22 +418,22 @@ impl android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioDa
         Ok(())
     }
     fn r#setDataAllowed(&self, _arg_serial: i32, _arg_allow: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#setDataAllowedResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setDataAllowed(_arg_serial, _arg_allow)
     }
     fn r#setDataProfile(&self, _arg_serial: i32, _arg_profiles: &[android_hardware_radio_data::aidl::android::hardware::radio::data::DataProfileInfo::DataProfileInfo]) -> binder::Result<()> {
-        self.respond(|r| r.r#setDataProfileResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setDataProfile(_arg_serial, _arg_profiles)
     }
     fn r#setDataThrottling(&self, _arg_serial: i32, _arg_dataThrottlingAction: android_hardware_radio_data::aidl::android::hardware::radio::data::DataThrottlingAction::DataThrottlingAction, _arg_completionDurationMillis: i64) -> binder::Result<()> {
         self.respond(|r| r.r#setDataThrottlingResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#setInitialAttachApn(&self, _arg_serial: i32, _arg_dataProfileInfo: Option<&android_hardware_radio_data::aidl::android::hardware::radio::data::DataProfileInfo::DataProfileInfo>) -> binder::Result<()> {
-        self.respond(|r| r.r#setInitialAttachApnResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setInitialAttachApn(_arg_serial, _arg_dataProfileInfo)
     }
     fn r#setResponseFunctions(&self, _arg_radioDataResponse: &binder::Strong<dyn android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioDataResponse::IRadioDataResponse>, _arg_radioDataIndication: &binder::Strong<dyn android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioDataIndication::IRadioDataIndication>) -> binder::Result<()> {
         self.h_setResponseFunctions(_arg_radioDataResponse, _arg_radioDataIndication)
     }
     fn r#setupDataCall(&self, _arg_serial: i32, _arg_accessNetwork: android_hardware_radio::aidl::android::hardware::radio::AccessNetwork::AccessNetwork, _arg_dataProfileInfo: &android_hardware_radio_data::aidl::android::hardware::radio::data::DataProfileInfo::DataProfileInfo, _arg_roamingAllowed: bool, _arg_reason: android_hardware_radio_data::aidl::android::hardware::radio::data::DataRequestReason::DataRequestReason, _arg_addresses: &[android_hardware_radio_data::aidl::android::hardware::radio::data::LinkAddress::LinkAddress], _arg_dnses: &[String], _arg_pduSessionId: i32, _arg_sliceInfo: Option<&android_hardware_radio_data::aidl::android::hardware::radio::data::SliceInfo::SliceInfo>, _arg_matchAllRuleAllowed: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#setupDataCallResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
+        self.h_setupDataCall(_arg_serial, _arg_accessNetwork, _arg_dataProfileInfo, _arg_roamingAllowed, _arg_reason, _arg_addresses, _arg_dnses, _arg_pduSessionId, _arg_sliceInfo, _arg_matchAllRuleAllowed)
     }
     fn r#startHandover(&self, _arg_serial: i32, _arg_callId: i32) -> binder::Result<()> {
         self.respond(|r| r.r#startHandoverResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))

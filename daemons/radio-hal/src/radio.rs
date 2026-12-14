@@ -3,7 +3,8 @@
 //! One slot's radio: the QMI DMS, NAS, UIM, WMS and Voice clients, the
 //! [`ril_core::RilState`] model fed from them, and the requests of
 //! `IRadioModem`, `IRadioSim`, `IRadioNetwork`, `IRadioMessaging`,
-//! `IRadioVoice` and `IRadioConfig` that reach the modem, answered with `ril_core::aidl` mirror types and
+//! `IRadioVoice`, `IRadioData` (calls in [`crate::data`]) and
+//! `IRadioConfig` that reach the modem, answered with `ril_core::aidl` mirror types and
 //! `RadioError` values.
 //!
 //! No binder here: the AIDL glue (`hal`, Android only) converts what these
@@ -11,12 +12,14 @@
 //! for the unsolicited indications. Everything in this module runs on the
 //! host against a mock transport.
 
+use crate::data::{self as dat, Call, Data, DataPlatform, DataSetup, SetupOutcome, Teardown};
 use qmi::uim;
 use qmi::{dms, nas, voice, wms, Message, Sensitive, Transport};
 use ril_core::aidl::{
     app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
     SignalStrength, SimApdu,
 };
+use ril_core::data::{self as rdata, cause, DataCallResult, DataProfile};
 use ril_core::pin::{self, Action, PinResult, Which};
 use ril_core::sms::{self, GsmBroadcastConfig, MtKind, SendResult};
 use ril_core::voice::{self as calls, CallTable};
@@ -40,6 +43,7 @@ pub const SMS_SEND_TIMEOUT: Duration = Duration::from_secs(45);
 pub mod error {
     pub use ril_core::aidl::radio_error::*;
     pub const MODEM_ERR: i32 = 40;
+    pub const INVALID_CALL_ID: i32 = 47;
 }
 
 /// The modem's QMI services one slot uses.
@@ -193,6 +197,8 @@ pub trait Callbacks {
     /// `IRadioVoiceIndication.callStateChanged`: the list
     /// [`Radio::current_calls`] answers has changed.
     fn call_state_changed(&self);
+    /// `IRadioDataIndication.dataCallListChanged`: every active call.
+    fn data_call_list_changed(&self, calls: &[DataCallResult]);
 }
 
 impl<C: Callbacks + ?Sized> Callbacks for std::sync::Arc<C> {
@@ -219,6 +225,9 @@ impl<C: Callbacks + ?Sized> Callbacks for std::sync::Arc<C> {
     }
     fn call_state_changed(&self) {
         (**self).call_state_changed()
+    }
+    fn data_call_list_changed(&self, calls: &[DataCallResult]) {
+        (**self).data_call_list_changed(calls)
     }
 }
 
@@ -412,6 +421,7 @@ pub struct Radio<T: Transport, C: Callbacks> {
     lte_info: Option<nas::LteSystemInfo>,
     /// The last call list the modem gave.
     calls: CallTable,
+    data: Data<T>,
     cb: C,
 }
 
@@ -436,6 +446,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             selection: None,
             lte_info: None,
             calls: CallTable::default(),
+            data: Data::default(),
             cb,
         }
     }
@@ -444,6 +455,12 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// restarts); `None` leaves the modem's.
     pub fn set_usage_at_attach(&mut self, usage: Option<u32>) {
         self.usage_at_attach = usage;
+    }
+
+    /// Lets `setupDataCall` start calls through `p` (still subject to
+    /// [`dat::GATE_PROP`]). Without a platform every setup is refused.
+    pub fn set_data_platform(&mut self, p: Box<dyn DataPlatform<T>>) {
+        self.data.platform = Some(Arc::new(Mutex::new(p)));
     }
 
     /// The model the getters answer from.
@@ -599,6 +616,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         self.mode_poll = None;
         self.sms_route = SmsRoute::Unknown;
         self.pending_ack = None;
+        self.drop_data_calls();
         self.apply(Event::ModemGone);
         // Calls don't survive the modem; Android re-reads the list.
         if self.calls.clear() {
@@ -1947,6 +1965,280 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             }
             None => sms::broadcast_configs(&self.broadcast.1),
         }
+    }
+}
+
+// ----- IRadioData -----
+
+/// The `setupDataCall` answer for a refusal from
+/// [`Radio::begin_setup_data_call`].
+pub fn refused((e, c): (i32, i32)) -> (i32, DataCallResult) {
+    (e, DataCallResult::failure(c))
+}
+
+impl<T: Transport, C: Callbacks> Radio<T, C> {
+    /// `setupDataCall` step 1, under the radio's lock: the safety gate,
+    /// the plan and a mux id. `Err` is the answer to give at once:
+    /// (`RadioError`, `DataCallFailCause`), see [`refused`].
+    pub fn begin_setup_data_call(
+        &mut self,
+        profile: &DataProfile,
+    ) -> Result<DataSetup<T>, (i32, i32)> {
+        let refuse = |e: i32, c: i32| Err((e, c));
+        let Some(platform) = self.data.platform.clone() else {
+            return refuse(error::REQUEST_NOT_SUPPORTED, cause::ERROR_UNSPECIFIED);
+        };
+        if !self.data.gate_open() {
+            if !self.data.gate_logged {
+                info!(
+                    "setupDataCall refused: {} is not 1 (mobile data is off unless the owner \
+                     turns it on, with a data SIM only, doha_android#229)",
+                    dat::GATE_PROP
+                );
+                self.data.gate_logged = true;
+            }
+            return refuse(error::REQUEST_NOT_SUPPORTED, cause::DATA_SETTINGS_DISABLED);
+        }
+        self.data.gate_logged = false;
+        if self.clients.is_none() {
+            return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
+        }
+        let roaming =
+            self.state.data_registration().reg_state == ril_core::aidl::RegState::RegRoaming;
+        let plan = match rdata::plan(profile, roaming) {
+            Ok(p) => p,
+            Err(c) => return refuse(error::NONE, c),
+        };
+        let Some(mux) = self.data.free_mux() else {
+            return refuse(error::NONE, cause::MAX_ACTIVE_PDP_CONTEXT_REACHED);
+        };
+        let config = self.data.config().expect("platform set");
+        info!(
+            "setupDataCall: APN {:?}, families {:?}, mux {mux}, endpoint {:?} on {}",
+            profile.apn, plan.families, config.ep, config.dev
+        );
+        self.data.reserved.push(mux);
+        Ok(DataSetup {
+            platform,
+            config,
+            mux,
+            plan,
+            profile: profile.clone(),
+            need_format: !self.data.format_set,
+            generation: self.data.generation,
+        })
+    }
+
+    /// `setupDataCall` step 3, under the radio's lock: keeps the call, or
+    /// gives the failure. A setup that spanned a modem restart is undone.
+    pub fn finish_setup_data_call(&mut self, out: SetupOutcome<T>) -> (i32, DataCallResult) {
+        self.data.reserved.retain(|&m| m != out.mux);
+        let legs = match out.legs {
+            Ok(l) => l,
+            Err(c) => return (error::NONE, DataCallResult::failure(c)),
+        };
+        let mut call = Call {
+            mux: out.mux,
+            ifname: dat::ifname(out.mux),
+            profile: out.profile,
+            legs,
+            result: DataCallResult::default(),
+        };
+        if out.generation != self.data.generation {
+            warn!("data call on {} outlived the modem; ending it", call.ifname);
+            Teardown {
+                platform: out.platform,
+                call,
+                stop: false,
+            }
+            .run();
+            return (
+                error::RADIO_NOT_AVAILABLE,
+                DataCallResult::failure(cause::ERROR_UNSPECIFIED),
+            );
+        }
+        if out.format_done {
+            self.data.format_set = true;
+        }
+        call.update_result();
+        let r = call.result.clone();
+        info!(
+            "data call {} up on {}: {} address(es), protocol {}",
+            r.cid,
+            r.ifname,
+            r.addresses.len(),
+            r.protocol
+        );
+        debug!("data call {}: {r:?}", r.cid);
+        self.data.calls.push(call);
+        // A disconnect that came during the setup.
+        self.process_data();
+        (error::NONE, r)
+    }
+
+    /// `setupDataCall` in one go (tests; the service splits it so the
+    /// wait for the network runs without the lock).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn setup_data_call(&mut self, profile: &DataProfile) -> (i32, DataCallResult) {
+        match self.begin_setup_data_call(profile) {
+            Ok(s) => {
+                let out = s.run();
+                self.finish_setup_data_call(out)
+            }
+            Err(r) => refused(r),
+        }
+    }
+
+    /// `deactivateDataCall` step 1: takes the call out of the list; run
+    /// the [`Teardown`] without the lock.
+    pub fn begin_deactivate_data_call(&mut self, cid: i32) -> Result<Teardown<T>, i32> {
+        let Some(i) = self.data.calls.iter().position(|c| c.cid() == cid) else {
+            return Err(error::INVALID_CALL_ID);
+        };
+        let platform = self.data.platform.clone().expect("calls need a platform");
+        info!("deactivateDataCall {cid}");
+        Ok(Teardown {
+            platform,
+            call: self.data.calls.remove(i),
+            stop: true,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn deactivate_data_call(&mut self, cid: i32) -> i32 {
+        match self.begin_deactivate_data_call(cid) {
+            Ok(t) => {
+                t.run();
+                error::NONE
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `getDataCallList`.
+    pub fn data_call_list(&self) -> Vec<DataCallResult> {
+        self.data.calls.iter().map(|c| c.result.clone()).collect()
+    }
+
+    /// Runs `f` on each data call's WDS clients (the service loop polls
+    /// their sockets for Packet Service Status).
+    pub fn data_clients<R>(&mut self, mut f: impl FnMut(&mut qmi::Client<T>) -> R) -> Vec<R> {
+        self.data
+            .calls
+            .iter_mut()
+            .flat_map(|c| c.legs.iter_mut())
+            .map(|l| f(l.wds.client()))
+            .collect()
+    }
+
+    /// Reads the data calls' WDS sockets without waiting: a leg the
+    /// network disconnected (or whose client went away) is dropped, a
+    /// call with none left is ended, and Android gets the new list.
+    pub fn process_data(&mut self) {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.data.calls.len() {
+            let call = &mut self.data.calls[i];
+            let cid = call.cid();
+            let before = call.legs.len();
+            call.legs.retain_mut(|leg| {
+                let c = leg.wds.client();
+                while matches!(c.process(Some(Duration::ZERO)), Ok(true)) {}
+                let mut keep = !c.is_gone();
+                while let Ok(Some(m)) = c.next_indication(Some(Duration::ZERO)) {
+                    if m.msg_id() != qmi::wds::msg::PACKET_SERVICE_STATUS {
+                        continue;
+                    }
+                    match qmi::wds::PacketServiceStatus::parse(&m) {
+                        Ok(s) if s.status == qmi::wds::connection_status::DISCONNECTED => {
+                            info!(
+                                "data call {cid} IPv{}: disconnected, {:?} -> cause {:#x}",
+                                leg.family,
+                                s.end,
+                                rdata::fail_cause(&s.end)
+                            );
+                            keep = false;
+                        }
+                        Ok(s) => info!("data call {cid} IPv{}: status {}", leg.family, s.status),
+                        Err(e) => warn!("data call {cid}: Packet Service Status: {e}"),
+                    }
+                }
+                keep
+            });
+            if call.legs.len() == before {
+                i += 1;
+                continue;
+            }
+            changed = true;
+            if call.legs.is_empty() {
+                let call = self.data.calls.remove(i);
+                if let Some(p) = self.data.platform.clone() {
+                    Teardown {
+                        platform: p,
+                        call,
+                        stop: false,
+                    }
+                    .run();
+                }
+            } else {
+                call.update_result();
+                i += 1;
+            }
+        }
+        if changed {
+            self.cb.data_call_list_changed(&self.data_call_list());
+        }
+    }
+
+    /// The modem left: its calls are gone with it. Deletes their links
+    /// and tells Android; the data format is set again next time.
+    fn drop_data_calls(&mut self) {
+        self.data.format_set = false;
+        self.data.generation += 1;
+        let calls: Vec<Call<T>> = self.data.calls.drain(..).collect();
+        if calls.is_empty() {
+            return;
+        }
+        if let Some(p) = self.data.platform.clone() {
+            for call in calls {
+                Teardown {
+                    platform: p.clone(),
+                    call,
+                    stop: false,
+                }
+                .run();
+            }
+        }
+        self.cb.data_call_list_changed(&[]);
+    }
+
+    /// `setDataProfile`: kept; calls use the profile `setupDataCall`
+    /// passes.
+    pub fn set_data_profiles(&mut self, profiles: Vec<DataProfile>) -> i32 {
+        info!("setDataProfile: {} profile(s)", profiles.len());
+        self.data.profiles = profiles;
+        error::NONE
+    }
+
+    /// `setInitialAttachApn`: kept only. Writing it to the modem (WDS
+    /// Modify Profile on the LTE attach profile) would change the modem's
+    /// stored profiles for good; the modem attaches with its own default
+    /// profile meanwhile. Revisit with a trace of which profile doha's
+    /// modem attaches with (doha_android#229).
+    pub fn set_initial_attach_apn(&mut self, p: Option<DataProfile>) -> i32 {
+        info!(
+            "setInitialAttachApn: {:?} (kept, not written to the modem)",
+            p.as_ref().map(|p| p.apn.as_str())
+        );
+        self.data.attach_apn = p;
+        error::NONE
+    }
+
+    /// `setDataAllowed`: recorded; the safety gate decides whether calls
+    /// start.
+    pub fn set_data_allowed(&mut self, allow: bool) -> i32 {
+        self.data.allowed = allow;
+        error::NONE
     }
 }
 
@@ -3324,5 +3616,371 @@ mod tests {
             m.voice.payloads(voice::msg::BURST_DTMF),
             vec![voice::burst_dtmf_request(1, "1#").unwrap()]
         );
+    }
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+    use crate::data::{DataSetup, DEFAULT_EP, GATE_PROP};
+    use crate::testutil::*;
+    use qmi::wds::{self, ip_family, StartNetwork};
+    use ril_core::data::protocol;
+    use std::rc::Rc;
+
+    /// Get Current Settings with an IPv4 and an IPv6 address (RFC 5737
+    /// and 3849 documentation addresses).
+    fn settings() -> Vec<u8> {
+        let mut v = Vec::new();
+        let a4 = |v: &mut Vec<u8>, t: u8, a: [u8; 4]| {
+            v.extend_from_slice(&[t, 4, 0]);
+            v.extend_from_slice(&u32::from_be_bytes(a).to_le_bytes());
+        };
+        a4(&mut v, 0x15, [192, 0, 2, 53]);
+        a4(&mut v, 0x1e, [192, 0, 2, 10]);
+        a4(&mut v, 0x20, [192, 0, 2, 9]);
+        a4(&mut v, 0x21, [255, 255, 255, 252]);
+        let a6 = "2001:db8::10"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        v.extend_from_slice(&[0x25, 17, 0]);
+        v.extend_from_slice(&a6);
+        v.push(64);
+        v.extend_from_slice(&[0x29, 4, 0, 0xdc, 0x05, 0, 0]);
+        v
+    }
+
+    fn profile(proto: i32) -> DataProfile {
+        DataProfile {
+            profile_id: 0,
+            apn: "internet".into(),
+            protocol: proto,
+            roaming_protocol: proto,
+            ..Default::default()
+        }
+    }
+
+    /// A ready-SIM radio with the data platform; the gate open if `open`.
+    fn setup(open: bool) -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
+        let m = Modem::new();
+        m.no_sim_online();
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        let d = DataSim::new(settings());
+        if open {
+            d.set_prop(GATE_PROP, "1");
+        }
+        let mut r = m.radio();
+        r.set_data_platform(d.platform());
+        (m, d, r)
+    }
+
+    #[test]
+    fn gate_default_off_refuses() {
+        // No platform at all.
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(
+            (e, res.cause),
+            (error::REQUEST_NOT_SUPPORTED, cause::ERROR_UNSPECIFIED)
+        );
+
+        // Platform, property unset or not "1": nothing reaches the modem
+        // or the kernel.
+        let (_m, d, mut r) = setup(false);
+        for v in [None, Some("0"), Some("true")] {
+            if let Some(v) = v {
+                d.set_prop(GATE_PROP, v);
+            }
+            let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+            assert_eq!(e, error::REQUEST_NOT_SUPPORTED);
+            assert_eq!(res.cause, cause::DATA_SETTINGS_DISABLED);
+            assert_eq!(res.ifname, "");
+        }
+        assert!(d.wds.borrow().is_empty());
+        assert!(d.wda_svc().sent_ids().is_empty());
+        assert!(d.link_ops().is_empty());
+        assert!(r.data_call_list().is_empty());
+    }
+
+    #[test]
+    fn setup_v4v6_sequence_and_result() {
+        let (_m, d, mut r) = setup(true);
+        let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+        assert_eq!(e, error::NONE);
+        assert_eq!(res.cause, cause::NONE);
+        assert_eq!((res.cid, res.ifname.as_str()), (1, "rmnet_data0"));
+        assert_eq!(res.protocol, protocol::IPV4V6);
+        assert_eq!(res.addresses, vec!["192.0.2.10/30", "2001:db8::10/64"]);
+        assert_eq!(res.gateways, vec!["192.0.2.9"]);
+        assert_eq!(res.dnses, vec!["192.0.2.53"]);
+        assert_eq!((res.mtu_v4, res.mtu_v6), (1500, 1500));
+
+        // WDA once: raw IP, QMAP both ways, the default endpoint.
+        let wda = d.wda_svc();
+        assert_eq!(wda.sent_ids(), vec![qmi::wda::msg::SET_DATA_FORMAT]);
+        assert_eq!(
+            wda.last(qmi::wda::msg::SET_DATA_FORMAT).1,
+            qmi::wda::DataFormat {
+                link_layer: qmi::wda::link_layer::RAW_IP,
+                ul_aggregation: qmi::wda::aggregation::QMAP,
+                dl_aggregation: qmi::wda::aggregation::QMAP,
+                dl_max_datagrams: 0,
+                dl_max_size: 0,
+                endpoint: DEFAULT_EP,
+            }
+            .encode()
+        );
+        // One WDS client per family, each bound to mux 1.
+        assert_eq!(d.wds.borrow().len(), 2);
+        for (n, fam) in [(0, ip_family::IPV4), (1, ip_family::IPV6)] {
+            let w = d.wds_svc(n);
+            assert_eq!(
+                w.sent_ids(),
+                vec![
+                    wds::msg::BIND_MUX_DATA_PORT,
+                    wds::msg::SET_IP_FAMILY,
+                    wds::msg::START_NETWORK,
+                    wds::msg::GET_CURRENT_SETTINGS
+                ]
+            );
+            assert_eq!(
+                w.last(wds::msg::BIND_MUX_DATA_PORT).1,
+                wds::bind_mux_data_port_request(DEFAULT_EP, 1, wds::client_type::TETHERED)
+            );
+            assert_eq!(w.last(wds::msg::SET_IP_FAMILY).1, vec![1, 1, 0, fam]);
+            assert_eq!(
+                w.last(wds::msg::START_NETWORK).1,
+                StartNetwork {
+                    apn: "internet",
+                    ip_family: Some(fam),
+                    ..Default::default()
+                }
+                .encode()
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            d.link_ops(),
+            vec![LinkOp::Create("rmnet_data0".into(), "rmnet_ipa0".into(), 1)]
+        );
+        assert_eq!(r.data_call_list(), vec![res]);
+
+        // A second call: next mux, no second data format.
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(
+            (e, res.cid, res.ifname.as_str()),
+            (error::NONE, 2, "rmnet_data1")
+        );
+        assert_eq!(res.protocol, protocol::IP);
+        assert_eq!(wda.sent_ids().len(), 1);
+        assert_eq!(
+            d.wds_svc(2).last(wds::msg::BIND_MUX_DATA_PORT).1,
+            wds::bind_mux_data_port_request(DEFAULT_EP, 2, wds::client_type::TETHERED)
+        );
+        assert_eq!(r.data_call_list().len(), 2);
+    }
+
+    #[test]
+    fn deactivate_stops_and_deletes() {
+        let (_m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IPV4V6));
+        assert_eq!(r.deactivate_data_call(1), error::NONE);
+        // Handles 0x100 and 0x101 (one per client).
+        assert_eq!(
+            d.wds_svc(0).last(wds::msg::STOP_NETWORK).1,
+            wds::stop_network_request(0x100)
+        );
+        assert_eq!(
+            d.wds_svc(1).last(wds::msg::STOP_NETWORK).1,
+            wds::stop_network_request(0x101)
+        );
+        assert_eq!(d.link_ops()[1], LinkOp::Delete("rmnet_data0".into()));
+        assert!(r.data_call_list().is_empty());
+        assert_eq!(r.deactivate_data_call(1), error::INVALID_CALL_ID);
+        // The mux is free again.
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data0");
+    }
+
+    #[test]
+    fn start_refused_maps_cause() {
+        let (_m, d, mut r) = setup(true);
+        // CALL_FAILED, generic 1013, verbose 3GPP 27 (missing or unknown APN).
+        d.next_wds.borrow_mut().push_back(vec![(
+            wds::msg::START_NETWORK,
+            fail(
+                wds::CALL_FAILED,
+                &[0x10, 2, 0, 0xf5, 0x03, 0x11, 4, 0, 6, 0, 27, 0],
+            ),
+        )]);
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::MISSING_UNKNOWN_APN));
+        assert_eq!(res.suggested_retry_ms, -1);
+        assert!(d.link_ops().is_empty());
+        assert!(r.data_call_list().is_empty());
+        assert_eq!(
+            d.wds_svc(0).sent_ids().last(),
+            Some(&wds::msg::START_NETWORK)
+        );
+
+        // IPv4v6 with IPv6 refused: the IPv4 call stands alone.
+        d.next_wds.borrow_mut().push_back(vec![]);
+        d.next_wds.borrow_mut().push_back(vec![(
+            wds::msg::START_NETWORK,
+            fail(wds::CALL_FAILED, &[0x10, 2, 0, 0xf5, 0x03]),
+        )]);
+        let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+        assert_eq!(
+            (e, res.cause, res.protocol),
+            (error::NONE, cause::NONE, protocol::IP)
+        );
+        assert_eq!(res.ifname, "rmnet_data0");
+        assert_eq!(res.addresses, vec!["192.0.2.10/30"]);
+
+        // PPP isn't asked of the modem at all.
+        let n = d.wds.borrow().len();
+        let (e, res) = r.setup_data_call(&profile(protocol::PPP));
+        assert_eq!((e, res.cause), (error::NONE, cause::PDP_PPP_NOT_SUPPORTED));
+        assert_eq!(d.wds.borrow().len(), n);
+    }
+
+    #[test]
+    fn link_failure_stops_the_call() {
+        let (_m, d, mut r) = setup(true);
+        *d.link_fail.lock().unwrap() = true;
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::ERROR_UNSPECIFIED));
+        assert_eq!(
+            d.wds_svc(0).last(wds::msg::STOP_NETWORK).1,
+            wds::stop_network_request(0x100)
+        );
+        assert!(r.data_call_list().is_empty());
+    }
+
+    #[test]
+    fn network_disconnect_removes_the_call() {
+        let (_m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IPV4V6));
+        r.setup_data_call(&profile(protocol::IP));
+        r.callbacks().clear();
+        // The network ends call 1's IPv6 leg: call 1 stays, IPv4 only.
+        d.wds_svc(1).indicate(
+            wds::msg::PACKET_SERVICE_STATUS,
+            &[0x01, 2, 0, 1, 0, 0x10, 2, 0, 0xeb, 0x03],
+        );
+        r.process_data();
+        assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![1, 2])]);
+        assert_eq!(r.data_call_list()[0].protocol, protocol::IP);
+        // Then the IPv4 leg: call 1 is gone, its link deleted.
+        d.wds_svc(0)
+            .indicate(wds::msg::PACKET_SERVICE_STATUS, &[0x01, 2, 0, 1, 0]);
+        r.process_data();
+        assert_eq!(r.callbacks().log()[1], Cb::DataCalls(vec![2]));
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        // Other statuses change nothing.
+        d.wds_svc(2)
+            .indicate(wds::msg::PACKET_SERVICE_STATUS, &[0x01, 2, 0, 2, 0]);
+        r.process_data();
+        assert_eq!(r.callbacks().log().len(), 2);
+    }
+
+    #[test]
+    fn modem_restart_drops_calls() {
+        let (m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IP));
+        r.callbacks().clear();
+        r.detach();
+        assert!(r.callbacks().log().contains(&Cb::DataCalls(vec![])));
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        assert!(r.data_call_list().is_empty());
+        // Not attached: refused.
+        let (e, _) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(e, error::RADIO_NOT_AVAILABLE);
+        // Back: the data format is set again.
+        r.attach(m.clients());
+        let (e, _) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(e, error::NONE);
+        assert_eq!(d.wda_svc().sent_ids().len(), 2);
+    }
+
+    #[test]
+    fn setup_spanning_a_restart_is_undone() {
+        let (m, d, mut r) = setup(true);
+        let s: DataSetup<MockT> = r
+            .begin_setup_data_call(&profile(protocol::IP))
+            .ok()
+            .unwrap();
+        let out = s.run();
+        r.detach();
+        r.attach(m.clients());
+        let (e, _) = r.finish_setup_data_call(out);
+        assert_eq!(e, error::RADIO_NOT_AVAILABLE);
+        assert!(r.data_call_list().is_empty());
+        assert_eq!(
+            d.link_ops(),
+            vec![
+                LinkOp::Create("rmnet_data0".into(), "rmnet_ipa0".into(), 1),
+                LinkOp::Delete("rmnet_data0".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_and_device_properties() {
+        let (_m, d, mut r) = setup(true);
+        d.set_prop(crate::data::EP_PROP, "4,2");
+        d.set_prop(crate::data::DEV_PROP, "rmnet_ipa1");
+        r.setup_data_call(&profile(protocol::IP));
+        let ep = wds::Endpoint {
+            ep_type: 4,
+            iface: 2,
+        };
+        assert_eq!(
+            d.wds_svc(0).last(wds::msg::BIND_MUX_DATA_PORT).1,
+            wds::bind_mux_data_port_request(ep, 1, wds::client_type::TETHERED)
+        );
+        assert_eq!(
+            d.link_ops(),
+            vec![LinkOp::Create("rmnet_data0".into(), "rmnet_ipa1".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn credentials_and_profiles() {
+        let (_m, d, mut r) = setup(true);
+        let mut p = profile(protocol::IP);
+        p.auth_type = ril_core::data::auth_type::PAP_CHAP;
+        p.user = qmi::Sensitive::new("user".into());
+        p.password = qmi::Sensitive::new("secret".into());
+        r.setup_data_call(&p);
+        assert_eq!(
+            d.wds_svc(0).last(wds::msg::START_NETWORK).1,
+            StartNetwork {
+                apn: "internet",
+                auth: Some(3),
+                username: "user",
+                password: "secret",
+                ip_family: Some(ip_family::IPV4),
+            }
+            .encode()
+            .unwrap()
+        );
+        assert_eq!(r.set_data_profiles(vec![p.clone()]), error::NONE);
+        assert_eq!(r.set_initial_attach_apn(Some(p)), error::NONE);
+        assert_eq!(r.set_data_allowed(false), error::NONE);
+        // Nothing was written to the modem's profiles.
+        assert!(!d.wds_svc(0).sent_ids().contains(&0x0028));
     }
 }

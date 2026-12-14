@@ -2,8 +2,9 @@
 
 A clean-room radio HAL for Android 17: the `android.hardware.radio.*`
 AIDL interfaces (version 5) for one SIM slot, over the modem's QMI DMS,
-NAS, UIM and WMS services on QRTR. M9a and M9b of doha_android's RIL
-plan (SIM and signal, doha_android#222; SMS, doha_android#228). Built on `crates/ril-core` (the model) and
+NAS, UIM, WMS, WDS and WDA services on QRTR. M9a, M9b and M9d of
+doha_android's RIL plan (SIM and signal, doha_android#222; SMS,
+doha_android#228; mobile data, doha_android#229). Built on `crates/ril-core` (the model) and
 `crates/qmi` (the clients). Written from AOSP's AIDL files, libqmi's QMI
 definitions and the specifications ril-core cites; no RIL code was used.
 
@@ -15,7 +16,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 | `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
 | `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
 | `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
-| `IRadioData/slot1` | stub: **`setupDataCall` always fails** (`REQUEST_NOT_SUPPORTED`), `getDataCallList` is empty. Mobile data is off by construction until M9d. |
+| `IRadioData/slot1` | `setupDataCall`, `deactivateDataCall`, `getDataCallList`, `dataCallListChanged` over WDS and rmnet links (#229, see "Mobile data"). **Off unless `persist.vendor.radio.open.data` is `1`**: otherwise `setupDataCall` answers `REQUEST_NOT_SUPPORTED`. `setDataProfile`, `setInitialAttachApn` (kept, not written to the modem), `setDataAllowed`: `NONE`. Throttling, keepalive, PDU session ids, slicing, handover: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioVoice/slot1` | CS calls over QMI Voice (doha_android#267): `dial` (CLIR as `#31#`/`*31#` prefix), `acceptCall`, `rejectCall`, `hangup` (`gsmIndex` is the modem's call id), `getCurrentCalls`, `sendDtmf`/`startDtmf`/`stopDtmf`/`sendBurstDtmf`; `callStateChanged` from the All Call Status indication. No `emergencyDial`, conference, hold/switch, call waiting or forwarding, USSD (all `REQUEST_NOT_SUPPORTED`); `getLastCallFailCause` unsupported too. Host-tested against a mock modem only: not run on the phone, and call audio is a separate ticket (#240). |
 
@@ -71,6 +72,81 @@ Raw Send and of MT messages (SMSC first, as ModemManager handles them),
 whether doha's modem accepts the transfer routes, and whether Dutch
 networks deliver SMS outside IMS at all.
 
+## Mobile data (#229)
+
+**Safety gate.** `setupDataCall` does nothing unless the property
+`persist.vendor.radio.open.data` is `1` (default: unset). Without it the
+answer is `REQUEST_NOT_SUPPORTED` (cause `DATA_SETTINGS_DISABLED`)
+before any QMI or netlink request, logged once per refusal streak, so a
+boot with any SIM in can't open a PDN. Mobile data on
+the test phone is allowed **only with a SIM that has a data plan**
+(doha_android#229): set the property by hand for such a test
+(`setprop persist.vendor.radio.open.data 1`), turn data off and clear it
+afterwards. The ticket text names `persist.doha.ril.data`; a vendor
+process may only use `vendor.`-prefixed properties, hence the name.
+
+Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
+`qmimodem/gprs-context.c`, libqmi's message definitions):
+
+1. Once per modem start: WDA Set Data Format: raw IP, QMAP (v1) uplink
+   and downlink, on the data endpoint.
+2. A free mux id 1..8 (`rmnet_data<mux-1>`); per IP family of the
+   profile (`IP`, `IPV6`, `IPV4V6` = one call each, as ModemManager
+   does; roaming uses `roamingProtocol`; PPP and non-IP fail with their
+   causes) a new WDS client: Bind Mux Data Port (endpoint, mux id, client
+   type tethered), Set IP Family, Start Network (APN, auth bits, user
+   name and password from the profile; 45 s), Get Current Settings
+   (addresses, gateways, DNS, P-CSCF, MTU, IP family).
+3. `ip link add link rmnet_ipa0 name rmnet_dataN type rmnet mux_id N+1`
+   over rtnetlink (`src/rmnet.rs`; an old link of that name is
+   replaced), parent and link up.
+4. `SetupDataCallResult`: cid = mux id, ifname, `a.b.c.d/len` from the
+   subnet mask, IPv6 `addr/prefix`, gateways, DNS, MTU per family (else
+   the profile's); netd and ConnectivityService do the rest.
+
+A family the network refuses is left out (IPv4v6 then comes up
+single-stack); if none comes up the result carries the cause: WDS's
+verbose 3GPP cause when Android knows it (it is the TS 24.008/24.301
+value `DataCallFailCause` uses), else the internal verbose reason or the
+generic reason matched by name (ril-core `data`). `deactivateDataCall`
+sends Stop Network on each client, closes them and deletes the link. A
+Packet Service Status `DISCONNECTED` drops that family; a call with
+none left is removed, its link deleted, and Android gets
+`dataCallListChanged` with the remaining calls (the legacy indication:
+a call missing from the list is a PDN the network ended). A modem
+restart drops every call the same way. Start Network and Stop Network
+run without the radio's lock, like SMS sends.
+
+Properties (read at each `setupDataCall`):
+
+| Property | Default | |
+|---|---|---|
+| `persist.vendor.radio.open.data` | unset (off) | `1` allows calls |
+| `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for Bind Mux Data Port and WDA (4 = EMBEDDED). **Unverified on mainline**: `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121) |
+| `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
+
+Untested on the phone: the endpoint ids with the mainline IPA driver,
+whether doha's modem accepts plain QMAP without checksum offload (rmnet
+then needs no `IFLA_RMNET_FLAGS` beyond ingress de-aggregation, its
+default), whether Packet Service Status reaches a client that registered
+for nothing (ModemManager relies on that), and the initial attach APN
+(the modem attaches with its own default profile; writing Android's to
+the modem with WDS Modify Profile would change its stored profiles for
+good, so it is only kept).
+
+Logs: APN names, mux ids, families, causes and MTUs at info level; IP
+addresses at debug level only; user names and passwords never (they are
+`Sensitive` in ril-core and left out of `StartNetwork`'s `Debug`).
+
+**Product needs** (not in this repo): the init service has
+`capabilities NET_ADMIN`; the product's sepolicy for the HAL's domain
+must allow `self:capability net_admin`, `self:netlink_route_socket
+{ create bind read write getattr setopt nlmsg_read nlmsg_write }`,
+reading the three properties (a `vendor_radio_open_data_prop` type in
+`property_contexts`, `get_prop`), and the usual `qipcrtr_socket` access;
+netd must be allowed to configure `rmnet_data*` (stock policy already
+names them for Qualcomm devices).
+
 ## Layout
 
 - `src/radio.rs`: the slot. Owns the QMI clients and ril-core's
@@ -80,6 +156,10 @@ networks deliver SMS outside IMS at all.
   answers the requests with ril-core's mirror types and `RadioError`
   values. Unsolicited changes go to the `Callbacks` trait. Host-tested
   against a mock modem (`src/testutil.rs`).
+- `src/data.rs`: data calls (setup, teardown, Packet Service Status,
+  the safety gate and properties), host-tested with a mock data modem
+  and mock links; `src/rmnet.rs`: rtnetlink messages for rmnet links
+  and the `Links` implementation.
 - `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS,
   UIM and WMS (and briefly Voice) on QRTR, attaches, polls the sockets and applies what
   arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the

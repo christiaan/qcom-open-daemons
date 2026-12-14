@@ -22,7 +22,8 @@
 //!   system, signal, operator names, their indications), [`uim::Uim`]
 //!   (card status, SIM file reads, PIN verify/unblock/change),
 //!   [`wms::Wms`] (raw SMS send, read, event report, ack), [`voice::Voice`]
-//!   (dial, answer, end, call list and its indication, DTMF) and
+//!   (dial, answer, end, call list and its indication, DTMF),
+//!   [`wds::Wds`] and [`wda::Wda`] (packet data calls, data format) and
 //!   [`loc::Loc`] (GNSS session, NMEA, satellites, position). Each module also has the
 //!   request encoders and response/indication parsers on their own, and
 //!   [`service`] has the service numbers. Identifiers, PDUs, SIM file
@@ -67,6 +68,8 @@ pub mod loc;
 pub mod nas;
 pub mod uim;
 pub mod voice;
+pub mod wda;
+pub mod wds;
 pub mod wms;
 
 pub use client::{Client, IndicationHandler};

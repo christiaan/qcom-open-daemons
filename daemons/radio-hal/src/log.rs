@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Logging under the tag `radio-hal-open`: liblog on Android, stderr on the
-//! host. Use the `info!`, `warn!` and `error!` macros from `main.rs`.
+//! host. Use the `debug!`, `info!`, `warn!` and `error!` macros from `main.rs`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    Debug,
     Info,
     Warn,
     Error,
@@ -22,6 +23,7 @@ pub fn write(level: Level, msg: &str) {
 
     // android/log.h priorities.
     let prio: c_int = match level {
+        Level::Debug => 3,
         Level::Info => 4,
         Level::Warn => 5,
         Level::Error => 6,

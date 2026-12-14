@@ -69,6 +69,7 @@ pub struct Indications {
     network: Mutex<Option<Strong<dyn net::IRadioNetworkIndication::IRadioNetworkIndication>>>,
     messaging: Mutex<Option<Strong<dyn msg::IRadioMessagingIndication::IRadioMessagingIndication>>>,
     voice: Mutex<Option<Strong<dyn voice::IRadioVoiceIndication::IRadioVoiceIndication>>>,
+    data: Mutex<Option<Strong<dyn data::IRadioDataIndication::IRadioDataIndication>>>,
 }
 
 const UNSOLICITED: RadioIndicationType = RadioIndicationType::UNSOLICITED;
@@ -142,13 +143,28 @@ impl Callbacks for Indications {
             check("callStateChanged", i.r#callStateChanged(UNSOLICITED));
         }
     }
+
+    // V5 deprecates this for IRadioDataResponse.dataCallListUpdated, whose
+    // list must mark a call inactive before dropping it. Telephony still
+    // takes the legacy indication, where a call missing from the list is
+    // a PDN the network ended, which is what this list means.
+    #[allow(deprecated)]
+    fn data_call_list_changed(&self, calls: &[ril_core::data::DataCallResult]) {
+        if let Some(i) = get(&self.data) {
+            let list: Vec<_> = calls.iter().map(convert::data_call_result).collect();
+            check(
+                "dataCallListChanged",
+                i.r#dataCallListChanged(UNSOLICITED, &list),
+            );
+        }
+    }
 }
 
 macro_rules! service {
     ($(#[$doc:meta])* $name:ident, $resp:ty) => {
         $(#[$doc])*
         pub struct $name {
-            // The data stub uses neither.
+            // Kept for a service that uses neither.
             #[allow(dead_code)]
             slot: Arc<Slot>,
             #[allow(dead_code)]
@@ -202,8 +218,9 @@ service!(
     dyn net::IRadioNetworkResponse::IRadioNetworkResponse
 );
 service!(
-    /// `IRadioData/slot1`: a stub. `setupDataCall` always fails, so no
-    /// PDN can come up whatever Android's settings say.
+    /// `IRadioData/slot1`: data calls over WDS and rmnet
+    /// (`crate::data`). `setupDataCall` fails unless the safety property
+    /// `persist.vendor.radio.open.data` is 1.
     RadioData,
     dyn data::IRadioDataResponse::IRadioDataResponse
 );
@@ -270,6 +287,7 @@ pub fn main() -> ExitCode {
     radio.set_usage_at_attach(crate::radio::usage_at_attach(&property(
         "persist.vendor.radio.open.usage",
     )));
+    radio.set_data_platform(Box::new(crate::service::SysData::default()));
     let slot = match Shared::new(radio) {
         Ok(s) => Arc::new(s),
         Err(e) => {

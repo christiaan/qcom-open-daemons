@@ -57,7 +57,10 @@ HANDWRITTEN = {
         "getVoiceRadioTechnology", "getNetworkSelectionMode",
         "getAllowedNetworkTypesBitmap", "getUsageSetting", "setUsageSetting",
     },
-    "IRadioData": {"setResponseFunctions"},
+    "IRadioData": {
+        "setResponseFunctions", "setupDataCall", "deactivateDataCall",
+        "getDataCallList", "setDataProfile", "setInitialAttachApn", "setDataAllowed",
+    },
     "IRadioMessaging": {
         "setResponseFunctions", "sendSms", "sendSmsExpectMore",
         "acknowledgeLastIncomingGsmSms", "getSmscAddress", "setSmscAddress",
@@ -81,9 +84,7 @@ SUCCEED = {
         "setLocationUpdates", "setAllowedNetworkTypesBitmap",
         "setNetworkSelectionModeAutomatic",
     },
-    # No data calls exist; every setupDataCall fails (mobile data is off
-    # by construction until IRadioData is implemented).
-    "IRadioData": {"getDataCallList"},
+    "IRadioData": set(),
     # Android passes its own memory state in each ack's cause; the modem
     # needs no separate report.
     "IRadioMessaging": {"reportSmsMemoryStatus"},

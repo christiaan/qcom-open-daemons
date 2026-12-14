@@ -4,9 +4,11 @@
 //! a [`Callbacks`] that records what it is told. Messages are built by
 //! hand from libqmi's TLV layouts, like ril-core's tests.
 
+use crate::data::DataPlatform;
 use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
+use crate::rmnet::Links;
 use qmi::uim::{app_state, app_type, card_state, pin_state};
-use qmi::{dms, nas, uim, voice, wms, Message, MessageType, Transport};
+use qmi::{dms, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
 use qrtr::{Addr, CtrlPacket, PORT_CTRL};
 use ril_core::aidl::{RadioState, SignalStrength};
 use ril_core::Config;
@@ -14,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One mock QMI service: answers each request from `replies` by message
@@ -201,6 +204,8 @@ pub enum Cb {
     StatusReport(Vec<u8>),
     SmsOnSim(i32),
     CallState,
+    /// `dataCallListChanged` with these cids.
+    DataCalls(Vec<i32>),
 }
 
 #[derive(Default)]
@@ -256,6 +261,10 @@ impl Callbacks for Recorder {
     }
     fn call_state_changed(&self) {
         self.push(Cb::CallState);
+    }
+
+    fn data_call_list_changed(&self, calls: &[ril_core::data::DataCallResult]) {
+        self.push(Cb::DataCalls(calls.iter().map(|c| c.cid).collect()));
     }
 }
 
@@ -380,4 +389,161 @@ pub fn lte_home_tlvs() -> Vec<u8> {
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
+}
+
+type Replies = Vec<(u16, Vec<u8>)>;
+
+/// A link operation the mock [`Links`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOp {
+    Create(String, String, u8),
+    Delete(String),
+}
+
+/// The data side of the mock modem: a new mock WDS service per client
+/// (so that each call leg gets its own indications), one WDA, and the
+/// properties and link operations, shared with the radio's platform.
+#[derive(Default)]
+pub struct DataSim {
+    /// Replies of every new WDS client.
+    pub wds_replies: RefCell<HashMap<u16, Vec<u8>>>,
+    /// Replies for the next clients, in order, over `wds_replies`.
+    pub next_wds: RefCell<VecDeque<Replies>>,
+    /// The WDS clients handed out, in order.
+    pub wds: RefCell<Vec<Rc<MockSvc>>>,
+    pub wda: RefCell<Option<Rc<MockSvc>>>,
+    pub props: Arc<Mutex<HashMap<String, String>>>,
+    pub links: Arc<Mutex<Vec<LinkOp>>>,
+    /// Make link creation fail.
+    pub link_fail: Arc<Mutex<bool>>,
+}
+
+thread_local! {
+    static DATA_SIM: RefCell<Option<Rc<DataSim>>> = const { RefCell::new(None) };
+}
+
+impl DataSim {
+    /// A data modem that connects every call: Bind, Set IP Family, Start
+    /// Network (handle 0x100 + n), Get Current Settings with `settings`.
+    pub fn new(settings: Vec<u8>) -> Rc<Self> {
+        let d = Rc::new(DataSim::default());
+        {
+            let mut r = d.wds_replies.borrow_mut();
+            r.insert(wds::msg::BIND_MUX_DATA_PORT, ok(&[]));
+            r.insert(wds::msg::SET_IP_FAMILY, ok(&[]));
+            r.insert(wds::msg::GET_CURRENT_SETTINGS, ok(&settings));
+            r.insert(wds::msg::STOP_NETWORK, ok(&[]));
+        }
+        let wda_svc = MockSvc::new(0x30);
+        wda_svc.reply(wda::msg::SET_DATA_FORMAT, ok(&[0x11, 4, 0, 2, 0, 0, 0]));
+        *d.wda.borrow_mut() = Some(wda_svc);
+        DATA_SIM.with(|s| *s.borrow_mut() = Some(d.clone()));
+        d
+    }
+
+    pub fn set_prop(&self, k: &str, v: &str) {
+        self.props.lock().unwrap().insert(k.into(), v.into());
+    }
+
+    pub fn link_ops(&self) -> Vec<LinkOp> {
+        self.links.lock().unwrap().clone()
+    }
+
+    pub fn wds_svc(&self, n: usize) -> Rc<MockSvc> {
+        self.wds.borrow()[n].clone()
+    }
+
+    pub fn wda_svc(&self) -> Rc<MockSvc> {
+        self.wda.borrow().clone().unwrap()
+    }
+
+    /// The platform for [`Radio::set_data_platform`].
+    pub fn platform(&self) -> Box<dyn DataPlatform<MockT>> {
+        Box::new(MockPlatform {
+            props: self.props.clone(),
+            links: MockLinks {
+                ops: self.links.clone(),
+                fail: self.link_fail.clone(),
+            },
+        })
+    }
+}
+
+/// Start Network success TLVs with packet data handle `h`.
+pub fn started(h: u32) -> Vec<u8> {
+    let mut v = vec![0x01, 4, 0];
+    v.extend_from_slice(&h.to_le_bytes());
+    ok(&v)
+}
+
+struct MockLinks {
+    ops: Arc<Mutex<Vec<LinkOp>>>,
+    fail: Arc<Mutex<bool>>,
+}
+
+impl Links for MockLinks {
+    fn create(&mut self, name: &str, parent: &str, mux_id: u8) -> io::Result<()> {
+        if *self.fail.lock().unwrap() {
+            return Err(io::Error::from_raw_os_error(1));
+        }
+        self.ops
+            .lock()
+            .unwrap()
+            .push(LinkOp::Create(name.into(), parent.into(), mux_id));
+        Ok(())
+    }
+    fn delete(&mut self, name: &str) -> io::Result<()> {
+        self.ops.lock().unwrap().push(LinkOp::Delete(name.into()));
+        Ok(())
+    }
+}
+
+/// Hands out clients of the thread's [`DataSim`]; Send because it holds
+/// none of them itself.
+struct MockPlatform {
+    props: Arc<Mutex<HashMap<String, String>>>,
+    links: MockLinks,
+}
+
+impl DataPlatform<MockT> for MockPlatform {
+    fn prop(&self, name: &str) -> Option<String> {
+        self.props.lock().unwrap().get(name).cloned()
+    }
+
+    fn wds(&mut self) -> Result<wds::Wds<MockT>, qmi::Error> {
+        let d = DATA_SIM
+            .with(|s| s.borrow().clone())
+            .expect("DataSim::new first");
+        let n = d.wds.borrow().len() as u32;
+        let svc = MockSvc::new(0x40 + n);
+        for (id, r) in d.wds_replies.borrow().iter() {
+            svc.reply(*id, r.clone());
+        }
+        svc.reply(wds::msg::START_NETWORK, started(0x100 + n));
+        if let Some(over) = d.next_wds.borrow_mut().pop_front() {
+            for (id, r) in over {
+                svc.reply(id, r);
+            }
+        }
+        d.wds.borrow_mut().push(svc.clone());
+        Ok(wds::Wds::new(qmi::Client::new(
+            MockT(svc.clone()),
+            svc.addr,
+        )))
+    }
+
+    fn wda(&mut self) -> Result<wda::Wda<MockT>, qmi::Error> {
+        let d = DATA_SIM
+            .with(|s| s.borrow().clone())
+            .expect("DataSim::new first");
+        let svc = d.wda_svc();
+        Ok(wda::Wda::new(qmi::Client::new(
+            MockT(svc.clone()),
+            svc.addr,
+        )))
+    }
+
+    fn links(&mut self) -> &mut dyn Links {
+        &mut self.links
+    }
 }

@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mobile data (`IRadioData`, doha_android#229): one QMI WDS client per
+//! call and IP family, bound to an rmnet mux id on the modem's data
+//! endpoint, and an `rmnet_dataN` link per call on the IPA modem netdev.
+//!
+//! The sequence follows ModemManager's `mm-bearer-qmi.c` and oFono's
+//! `qmimodem/gprs-context.c`: WDA Set Data Format once (raw IP, QMAP), then
+//! per family Bind Mux Data Port, Set IP Family, Start Network with the
+//! APN Android hands over, Get Current Settings for the addresses; Stop
+//! Network and closing the client to end it. Android's side is AOSP's
+//! `DataNetwork`/`CellularDataService`: `setupDataCall` gets back
+//! `SetupDataCallResult` (ifname, addresses, gateways, DNS, MTU) and netd
+//! configures the interface; `dataCallListChanged` reports calls the
+//! network ended.
+//!
+//! **Safety gate**: [`GATE_PROP`] must be `1` for `setupDataCall` to do
+//! anything; otherwise it fails with `REQUEST_NOT_SUPPORTED` before any
+//! QMI or netlink request. Default off. Mobile data is only allowed
+//! on the test phone with a data SIM in (doha_android#229): set the
+//! property by hand for such a test and clear it after.
+//!
+//! Privacy: APN user names and passwords are never logged (ril-core keeps
+//! them [`qmi::Sensitive`]); IP addresses go to the debug log only.
+
+use crate::rmnet::Links;
+use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
+use qmi::{wda, Transport};
+use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// `1` lets `setupDataCall` start calls; anything else (the default,
+/// unset) refuses them.
+pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
+/// The modem's data endpoint for Bind Mux Data Port and WDA Set Data
+/// Format: `<type>,<interface>` (libqmi `QmiDataEndpointType`; 4 is
+/// EMBEDDED).
+pub const EP_PROP: &str = "persist.vendor.radio.open.data_ep";
+/// The modem netdev the rmnet links go on.
+pub const DEV_PROP: &str = "persist.vendor.radio.open.data_dev";
+
+/// Default endpoint: EMBEDDED, interface 1. **Unverified on mainline**:
+/// it is what the stock data daemon used on doha's 4.14 kernel (the
+/// netmgrd layer-2 doc, doha_android#121); the mainline IPA driver's
+/// AP<->modem endpoints may need another interface number. Override with
+/// [`EP_PROP`].
+pub const DEFAULT_EP: Endpoint = Endpoint {
+    ep_type: wds::endpoint_type::EMBEDDED,
+    iface: 1,
+};
+pub const DEFAULT_DEV: &str = "rmnet_ipa0";
+
+/// Calls at once; mux ids 1..=MAX_CALLS, `rmnet_data{mux - 1}`.
+pub const MAX_CALLS: u8 = 8;
+
+/// How long Start Network may take: the network's answer to the PDN
+/// connectivity request (TS 24.301 T3482 is 8 s, sent up to 5 times).
+pub const START_TIMEOUT: Duration = Duration::from_secs(45);
+
+const TIMEOUT: Duration = crate::radio::TIMEOUT;
+
+/// What a data call needs from the system: properties, new QMI clients
+/// (WDS per call, WDA for the data format) and rmnet links. The service's
+/// is [`crate::service::SysData`]; tests use a mock.
+pub trait DataPlatform<T: Transport>: Send {
+    fn prop(&self, name: &str) -> Option<String>;
+    fn wds(&mut self) -> Result<wds::Wds<T>, qmi::Error>;
+    fn wda(&mut self) -> Result<wda::Wda<T>, qmi::Error>;
+    fn links(&mut self) -> &mut dyn Links;
+}
+
+pub type Platform<T> = Arc<Mutex<Box<dyn DataPlatform<T>>>>;
+
+fn lock<T: Transport>(p: &Platform<T>) -> MutexGuard<'_, Box<dyn DataPlatform<T>>> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A system property (Android); `None` elsewhere or when unset.
+pub fn system_property(name: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::{c_char, CStr, CString};
+        let n = CString::new(name).ok()?;
+        let mut buf = [0 as c_char; 92]; // PROP_VALUE_MAX
+                                         // SAFETY: NUL-terminated name, buffer of PROP_VALUE_MAX bytes.
+        let len = unsafe { libc::__system_property_get(n.as_ptr(), buf.as_mut_ptr()) };
+        if len <= 0 {
+            return None;
+        }
+        // SAFETY: the call NUL-terminates the value.
+        let v = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        Some(v.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// `<type>,<interface>` as in [`EP_PROP`].
+pub fn parse_endpoint(s: &str) -> Option<Endpoint> {
+    let (t, i) = s.split_once(',')?;
+    Some(Endpoint {
+        ep_type: t.trim().parse().ok()?,
+        iface: i.trim().parse().ok()?,
+    })
+}
+
+/// The data path settings from the properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataConfig {
+    pub ep: Endpoint,
+    pub dev: String,
+}
+
+impl DataConfig {
+    fn read<T: Transport>(p: &dyn DataPlatform<T>) -> Self {
+        let ep = match p.prop(EP_PROP) {
+            None => DEFAULT_EP,
+            Some(s) => parse_endpoint(&s).unwrap_or_else(|| {
+                warn!("{EP_PROP}={s:?} is not <type>,<interface>; using the default");
+                DEFAULT_EP
+            }),
+        };
+        let dev = p
+            .prop(DEV_PROP)
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| DEFAULT_DEV.into());
+        DataConfig { ep, dev }
+    }
+
+    fn data_format(&self) -> wda::DataFormat {
+        wda::DataFormat {
+            link_layer: wda::link_layer::RAW_IP,
+            ul_aggregation: wda::aggregation::QMAP,
+            dl_aggregation: wda::aggregation::QMAP,
+            dl_max_datagrams: 0,
+            dl_max_size: 0,
+            endpoint: self.ep,
+        }
+    }
+}
+
+pub fn ifname(mux: u8) -> String {
+    format!("rmnet_data{}", mux - 1)
+}
+
+/// One IP family of a call: its WDS client (closing it ends the call).
+pub struct Leg<T: Transport> {
+    pub family: u8,
+    pub wds: wds::Wds<T>,
+    pub handle: u32,
+    pub settings: CurrentSettings,
+}
+
+/// An active call.
+pub struct Call<T: Transport> {
+    pub mux: u8,
+    pub ifname: String,
+    pub profile: DataProfile,
+    pub legs: Vec<Leg<T>>,
+    pub result: DataCallResult,
+}
+
+impl<T: Transport> Call<T> {
+    pub fn cid(&self) -> i32 {
+        self.mux.into()
+    }
+
+    pub fn update_result(&mut self) {
+        let legs: Vec<(u8, &CurrentSettings)> =
+            self.legs.iter().map(|l| (l.family, &l.settings)).collect();
+        self.result = data::call_result(self.cid(), &self.ifname, &legs, &self.profile);
+    }
+}
+
+/// Ends a call outside the radio's lock: Stop Network on each leg (unless
+/// the network already ended it), close the clients, delete the link.
+pub struct Teardown<T: Transport> {
+    pub platform: Platform<T>,
+    pub call: Call<T>,
+    pub stop: bool,
+}
+
+impl<T: Transport> Teardown<T> {
+    pub fn run(self) {
+        let cid = self.call.cid();
+        for mut leg in self.call.legs {
+            if self.stop {
+                if let Err(e) = leg.wds.stop_network(leg.handle, TIMEOUT) {
+                    warn!("data call {cid}: WDS Stop Network (IPv{}): {e}", leg.family);
+                }
+            }
+        }
+        if let Err(e) = lock(&self.platform).links().delete(&self.call.ifname) {
+            warn!("data call {cid}: deleting {}: {e}", self.call.ifname);
+        }
+        info!("data call {cid} on {} ended", self.call.ifname);
+    }
+}
+
+/// A `setupDataCall` between `Radio::begin_setup_data_call` and
+/// `Radio::finish_setup_data_call`: what the QMI and netlink requests
+/// need, so that they run without the radio's lock.
+pub struct DataSetup<T: Transport> {
+    pub(crate) platform: Platform<T>,
+    pub(crate) config: DataConfig,
+    pub(crate) mux: u8,
+    pub(crate) plan: CallPlan,
+    pub(crate) profile: DataProfile,
+    pub(crate) need_format: bool,
+    pub(crate) generation: u64,
+}
+
+/// What [`DataSetup::run`] brought back.
+pub struct SetupOutcome<T: Transport> {
+    pub(crate) mux: u8,
+    pub(crate) generation: u64,
+    pub(crate) format_done: bool,
+    pub(crate) profile: DataProfile,
+    pub(crate) platform: Platform<T>,
+    /// The connected legs, or the `DataCallFailCause`.
+    pub(crate) legs: Result<Vec<Leg<T>>, i32>,
+}
+
+impl<T: Transport> DataSetup<T> {
+    /// The QMI and netlink part; call it without the radio's lock.
+    pub fn run(self) -> SetupOutcome<T> {
+        let mut out = SetupOutcome {
+            mux: self.mux,
+            generation: self.generation,
+            format_done: false,
+            profile: self.profile.clone(),
+            platform: self.platform.clone(),
+            legs: Err(cause::ERROR_UNSPECIFIED),
+        };
+        if self.need_format {
+            let fmt = self.config.data_format();
+            let r = lock(&self.platform)
+                .wda()
+                .and_then(|mut w| w.set_data_format(&fmt, TIMEOUT));
+            match r {
+                Ok(r) => {
+                    info!("WDA data format: {r:?}");
+                    out.format_done = true;
+                }
+                Err(e) => {
+                    warn!("WDA Set Data Format: {e}");
+                    return out;
+                }
+            }
+        }
+        let mut legs = Vec::new();
+        let mut first_cause = None;
+        for &f in &self.plan.families {
+            match self.start_leg(f) {
+                Ok(l) => legs.push(l),
+                Err(c) => {
+                    first_cause.get_or_insert(c);
+                }
+            }
+        }
+        if legs.is_empty() {
+            out.legs = Err(first_cause.unwrap_or(cause::ERROR_UNSPECIFIED));
+            return out;
+        }
+        let name = ifname(self.mux);
+        if let Err(e) = lock(&self.platform)
+            .links()
+            .create(&name, &self.config.dev, self.mux)
+        {
+            warn!(
+                "creating {name} on {} (mux {}): {e}",
+                self.config.dev, self.mux
+            );
+            for mut l in legs {
+                let _ = l.wds.stop_network(l.handle, TIMEOUT);
+            }
+            return out;
+        }
+        out.legs = Ok(legs);
+        out
+    }
+
+    /// Starts one family's call on a new WDS client.
+    fn start_leg(&self, family: u8) -> Result<Leg<T>, i32> {
+        let fail = |what: &str, e: qmi::Error| {
+            warn!("data mux {} IPv{family}: {what}: {e}", self.mux);
+            cause::ERROR_UNSPECIFIED
+        };
+        let mut w = lock(&self.platform)
+            .wds()
+            .map_err(|e| fail("WDS client", e))?;
+        w.bind_mux_data_port(
+            self.config.ep,
+            self.mux,
+            wds::client_type::TETHERED,
+            TIMEOUT,
+        )
+        .map_err(|e| fail("WDS Bind Mux Data Port", e))?;
+        if let Err(e) = w.set_ip_family(family, TIMEOUT) {
+            // Older firmware may refuse it for IPv4, the default.
+            warn!("data mux {} IPv{family}: WDS Set IP Family: {e}", self.mux);
+        }
+        let req = StartNetwork {
+            apn: &self.profile.apn,
+            auth: self.plan.auth,
+            username: self.profile.user.expose(),
+            password: self.profile.password.expose(),
+            ip_family: Some(family),
+        };
+        let handle = match w.start_network(&req, START_TIMEOUT) {
+            Ok(StartResult::Connected { handle }) => handle,
+            Ok(StartResult::Failed { error, end }) => {
+                let c = data::fail_cause(&end);
+                info!(
+                    "data mux {} IPv{family}: Start Network refused: QMI error {error}, {end:?} -> cause {c:#x}",
+                    self.mux
+                );
+                return Err(c);
+            }
+            Err(e) => return Err(fail("WDS Start Network", e)),
+        };
+        let settings = match w.current_settings(TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = w.stop_network(handle, TIMEOUT);
+                return Err(fail("WDS Get Current Settings", e));
+            }
+        };
+        info!(
+            "data mux {} IPv{family}: connected, MTU {:?}",
+            self.mux, settings.mtu
+        );
+        debug!("data mux {} IPv{family}: {settings:?}", self.mux);
+        Ok(Leg {
+            family,
+            wds: w,
+            handle,
+            settings,
+        })
+    }
+}
+
+/// The radio's data state.
+pub struct Data<T: Transport> {
+    pub platform: Option<Platform<T>>,
+    pub calls: Vec<Call<T>>,
+    /// Mux ids of setups in flight.
+    pub reserved: Vec<u8>,
+    /// WDA Set Data Format done since the modem's services appeared.
+    pub format_set: bool,
+    /// Counts modem restarts, so a setup that spans one is dropped.
+    pub generation: u64,
+    /// `setDataProfile` and `setInitialAttachApn`, kept for later use
+    /// (nothing is written to the modem's profiles).
+    pub profiles: Vec<DataProfile>,
+    pub attach_apn: Option<DataProfile>,
+    pub allowed: bool,
+    /// The gate's refusal was logged (once until data is allowed again).
+    pub gate_logged: bool,
+}
+
+impl<T: Transport> Default for Data<T> {
+    fn default() -> Self {
+        Data {
+            platform: None,
+            calls: Vec::new(),
+            reserved: Vec::new(),
+            format_set: false,
+            generation: 0,
+            profiles: Vec::new(),
+            attach_apn: None,
+            allowed: true,
+            gate_logged: false,
+        }
+    }
+}
+
+impl<T: Transport> Data<T> {
+    /// The lowest mux id neither in use nor reserved.
+    pub fn free_mux(&self) -> Option<u8> {
+        (1..=MAX_CALLS)
+            .find(|m| !self.reserved.contains(m) && !self.calls.iter().any(|c| c.mux == *m))
+    }
+
+    pub fn config(&self) -> Option<DataConfig> {
+        self.platform.as_ref().map(|p| DataConfig::read(&**lock(p)))
+    }
+
+    /// Whether [`GATE_PROP`] is `1`.
+    pub fn gate_open(&self) -> bool {
+        self.platform
+            .as_ref()
+            .is_some_and(|p| lock(p).prop(GATE_PROP).as_deref() == Some("1"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_and_names() {
+        assert_eq!(
+            parse_endpoint("4, 1"),
+            Some(Endpoint {
+                ep_type: 4,
+                iface: 1
+            })
+        );
+        assert_eq!(parse_endpoint("4"), None);
+        assert_eq!(parse_endpoint("x,1"), None);
+        assert_eq!(ifname(1), "rmnet_data0");
+        assert_eq!(ifname(8), "rmnet_data7");
+    }
+}

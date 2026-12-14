@@ -554,16 +554,84 @@ impl RadioMessaging {
     }
 }
 
-// ----- stubs: only the callbacks are kept -----
+// ----- IRadioData -----
 
 impl RadioData {
     pub(super) fn h_setResponseFunctions(
         &self,
         r: &Resp<dyn data::IRadioDataResponse::IRadioDataResponse>,
-        _i: &Resp<dyn data::IRadioDataIndication::IRadioDataIndication>,
+        i: &Resp<dyn data::IRadioDataIndication::IRadioDataIndication>,
     ) -> binder::Result<()> {
         set(&self.resp, r.clone());
+        set(&self.ind.data, i.clone());
         Ok(())
+    }
+
+    // The access network, reason, addresses and DNS servers to keep (a
+    // handover), PDU session, slice and match-all rule are for IWLAN
+    // handover and 5G; the modem picks the RAT itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn h_setupDataCall(
+        &self,
+        serial: i32,
+        _access_network: base::AccessNetwork::AccessNetwork,
+        profile: &data::DataProfileInfo::DataProfileInfo,
+        _roaming_allowed: bool,
+        _reason: data::DataRequestReason::DataRequestReason,
+        _addresses: &[data::LinkAddress::LinkAddress],
+        _dnses: &[String],
+        _pdu_session_id: i32,
+        _slice_info: Option<&data::SliceInfo::SliceInfo>,
+        _match_all_rule_allowed: bool,
+    ) -> binder::Result<()> {
+        let (e, res) = self.slot.setup_data_call(&convert::data_profile(profile));
+        let res = convert::data_call_result(&res);
+        self.respond(|r| r.r#setupDataCallResponse(&info(serial, e), &res))
+    }
+
+    pub(super) fn h_deactivateDataCall(
+        &self,
+        serial: i32,
+        cid: i32,
+        _reason: data::DataRequestReason::DataRequestReason,
+    ) -> binder::Result<()> {
+        let e = self.slot.deactivate_data_call(cid);
+        self.respond(|r| r.r#deactivateDataCallResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_getDataCallList(&self, serial: i32) -> binder::Result<()> {
+        let list: Vec<_> = self
+            .slot
+            .with(|r| r.data_call_list())
+            .iter()
+            .map(convert::data_call_result)
+            .collect();
+        self.respond(|r| r.r#getDataCallListResponse(&info(serial, error::NONE), &list))
+    }
+
+    pub(super) fn h_setDataProfile(
+        &self,
+        serial: i32,
+        profiles: &[data::DataProfileInfo::DataProfileInfo],
+    ) -> binder::Result<()> {
+        let p = profiles.iter().map(convert::data_profile).collect();
+        let e = self.slot.with(|r| r.set_data_profiles(p));
+        self.respond(|r| r.r#setDataProfileResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_setInitialAttachApn(
+        &self,
+        serial: i32,
+        profile: Option<&data::DataProfileInfo::DataProfileInfo>,
+    ) -> binder::Result<()> {
+        let p = profile.map(convert::data_profile);
+        let e = self.slot.with(|r| r.set_initial_attach_apn(p));
+        self.respond(|r| r.r#setInitialAttachApnResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_setDataAllowed(&self, serial: i32, allow: bool) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.set_data_allowed(allow));
+        self.respond(|r| r.r#setDataAllowedResponse(&info(serial, e)))
     }
 }
 
