@@ -26,6 +26,15 @@ pub fn radio_state(mode: u8) -> RadioState {
     }
 }
 
+/// Modes the modem leaves by itself, so one reading isn't the answer:
+/// shutting down and resetting. Used to poll Get Operating Mode.
+pub fn is_transient(mode: u8) -> bool {
+    matches!(
+        mode,
+        operating_mode::RESETTING | operating_mode::SHUTTING_DOWN
+    )
+}
+
 /// The DMS operating mode that `setRadioPower(on)` asks for.
 pub fn operating_mode_for_power(on: bool) -> u8 {
     if on {

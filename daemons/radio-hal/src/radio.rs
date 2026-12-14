@@ -181,6 +181,9 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
     }
 }
 
+/// The wait between Get Operating Mode polls while the mode is transient.
+const MODE_POLL: Duration = Duration::from_secs(1);
+
 /// A pending retry of Set Operating Mode online.
 #[derive(Debug, Clone, Copy)]
 struct PowerRetry {
@@ -221,6 +224,12 @@ pub struct Radio<T: Transport, C: Callbacks> {
     /// A `setRadioPower(true)` that the modem answered with
     /// `DEVICE_NOT_READY`, to try again (ril-core's `modem::retry_delay`).
     power_retry: Option<PowerRetry>,
+    /// When to ask Get Operating Mode again: while the modem reports a
+    /// transient mode (shutting down, resetting) or none is known. The
+    /// modem sends no indication when it leaves shutting-down on its own
+    /// at boot (doha_android#222), and Android asks for nothing while the
+    /// radio is UNAVAILABLE, so the HAL has to look.
+    mode_poll: Option<Instant>,
     /// The subscription application was ready at the last card status.
     sub_ready: bool,
     thresholds: nas::SignalThresholds,
@@ -236,6 +245,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             baseband: None,
             mode: None,
             power_retry: None,
+            mode_poll: None,
             sub_ready: false,
             thresholds: startup::signal_thresholds(),
             cb,
@@ -308,8 +318,12 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 log_mode("at attach", &m);
                 events.push(Event::OperatingMode(m.mode));
             }
-            Err(e) => warn!("DMS Get Operating Mode: {e}"),
+            Err(e) => {
+                warn!("DMS Get Operating Mode: {e}");
+                self.mode_poll = Some(Instant::now() + MODE_POLL);
+            }
         }
+        let c = self.clients.as_mut().expect("just set");
         match c.uim.card_status(TIMEOUT) {
             Ok(s) => events.push(Event::CardStatus(s)),
             Err(e) => warn!("UIM Get Card Status: {e}"),
@@ -325,6 +339,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     pub fn detach(&mut self) {
         self.clients = None;
         self.power_retry = None;
+        self.mode_poll = None;
         self.apply(Event::ModemGone);
     }
 
@@ -401,6 +416,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                         info!("operating mode {} ({m})", dms::operating_mode::name(*m));
                     }
                     self.mode = Some(*m);
+                    self.mode_poll = modem::is_transient(*m).then(|| Instant::now() + MODE_POLL);
                     if *m == dms::operating_mode::ONLINE {
                         self.power_retry = None;
                     }
@@ -593,6 +609,28 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let (_, outcome) = self.set_mode(dms::operating_mode::ONLINE);
         if outcome == modem::PowerOutcome::RetryLater {
             self.schedule_power_retry(r.attempt + 1, now);
+        }
+    }
+
+    /// When Get Operating Mode is due again, if the mode is transient.
+    pub fn mode_poll_due(&self) -> Option<Instant> {
+        self.clients.as_ref().and(self.mode_poll)
+    }
+
+    /// Asks for the operating mode if the poll is due at `now`. The
+    /// answer goes through the same path as an indication, so a change of
+    /// the derived radio state reaches Android as `radioStateChanged`. A
+    /// transient answer or a failed request is asked again in a second;
+    /// a stable mode ends the polling.
+    pub fn poll_mode(&mut self, now: Instant) {
+        let Some(at) = self.mode_poll else { return };
+        if at > now || self.clients.is_none() {
+            return;
+        }
+        self.mode_poll = None;
+        match self.read_mode() {
+            Some(m) if !modem::is_transient(m) => {}
+            _ => self.mode_poll = Some(now + MODE_POLL),
         }
     }
 
@@ -993,6 +1031,68 @@ mod tests {
         m2.no_sim_online();
         r.attach(m2.clients());
         assert_eq!(r.state().radio_state(), RadioState::On);
+    }
+
+    /// #222: attached while the modem reports shutting-down; Android got
+    /// UNAVAILABLE and asks for nothing. The modem then leaves that mode
+    /// without an indication: the poll finds out.
+    #[test]
+    fn leaving_shutting_down_is_polled() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.no_sim_online();
+        m.dms.reply(
+            dms::msg::GET_OPERATING_MODE,
+            ok(&[0x01, 1, 0, SHUTTING_DOWN]),
+        );
+        let mut r = m.radio();
+        assert_eq!(r.state().radio_state(), RadioState::Unavailable);
+        assert!(r.mode_poll_due().is_some());
+        r.callbacks().clear();
+        let later = Instant::now() + Duration::from_secs(2);
+        // Not due yet: nothing is asked.
+        let before = m.dms.sent_ids().len();
+        r.poll_mode(Instant::now());
+        assert_eq!(m.dms.sent_ids().len(), before);
+        // Still shutting down: asked again, no notification.
+        r.poll_mode(later);
+        assert!(r.callbacks().log().is_empty());
+        assert!(r.mode_poll_due().is_some());
+        // Offline then low power (as the doha modem does): off.
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, LOW_POWER]));
+        r.poll_mode(later + Duration::from_secs(2));
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        assert_eq!(r.callbacks().log(), vec![Cb::Radio(RadioState::Off)]);
+        // Stable: polling stops.
+        assert!(r.mode_poll_due().is_none());
+        // Android then sends setRadioPower(true): online.
+        m.dms.reply(SET, ok(&[]));
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, ONLINE]));
+        assert_eq!(r.set_radio_power(true), error::NONE);
+        assert_eq!(m.dms.payloads(SET), vec![vec![0x01, 1, 0, ONLINE]]);
+        assert_eq!(r.state().radio_state(), RadioState::On);
+    }
+
+    /// The indication also ends the polling.
+    #[test]
+    fn indication_ends_mode_poll() {
+        use dms::operating_mode::*;
+        let m = Modem::new();
+        m.no_sim_online();
+        m.dms.reply(
+            dms::msg::GET_OPERATING_MODE,
+            ok(&[0x01, 1, 0, SHUTTING_DOWN]),
+        );
+        let mut r = m.radio();
+        r.callbacks().clear();
+        m.dms
+            .indicate(dms::msg::EVENT_REPORT, &[0x14, 1, 0, LOW_POWER]);
+        r.process(Svc::Dms);
+        assert_eq!(r.state().radio_state(), RadioState::Off);
+        assert!(r.mode_poll_due().is_none());
+        assert_eq!(r.callbacks().log(), vec![Cb::Radio(RadioState::Off)]);
     }
 
     /// Get Operating Mode response TLVs: `mode`, and offline reason

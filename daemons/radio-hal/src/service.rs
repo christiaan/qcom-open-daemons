@@ -102,7 +102,14 @@ impl<C: Callbacks + Send> Shared<C> {
                 })
                 .collect();
             // Wake for a pending radio power retry, else wait for input.
-            let timeout = self.lock().power_retry_due().map_or(-1, |due| {
+            let timeout = {
+                let r = self.lock();
+                [r.power_retry_due(), r.mode_poll_due()]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            }
+            .map_or(-1, |due| {
                 let ms = due.saturating_duration_since(Instant::now()).as_millis();
                 ms.min(i32::MAX as u128) as i32
             });
@@ -131,6 +138,7 @@ impl<C: Callbacks + Send> Shared<C> {
                     r.process(s);
                 }
                 r.retry_power(Instant::now());
+                r.poll_mode(Instant::now());
                 r.is_gone()
             };
             if gone {
