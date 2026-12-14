@@ -20,7 +20,8 @@ the radio HAL's state: QMI mapped to Android's radio AIDL types
 (SIM and signal; data, SMS and voice are stubs; doha_android#222), and
 `crates/gnss-core`, the GNSS HAL's state: QMI LOC sessions and reports
 mapped to Android's GNSS AIDL types (doha_android#196; same kind of
-README). Run on a phone:
+README), with `daemons/gnss-hal`, the clean-room GNSS AIDL HAL on it
+(standalone fixes, satellites and NMEA; doha_android#227). Run on a phone:
 `crates/qseecom` (4.14 backend) through `tools/fpc-probe`, which loads
 the FPC fingerprint TA and reads its build info.
 
@@ -60,6 +61,7 @@ crates/gnss-core/ GNSS HAL state: QMI LOC sessions, fixes, satellites and
 crates/qseecom/   QSEECom client: load TrustZone apps, send them commands
 daemons/<name>/   one directory per replacement daemon or open HAL service
                   (daemons/radio-hal: android.hardware.radio.* V5 over ril-core)
+                  (daemons/gnss-hal: android.hardware.gnss V7 over gnss-core)
 libs/<name>/      one directory per replacement vendor shared library
                   (C ABI, same file name and soname as the blob)
 tools/<name>/     test tools, probes and proofs of concept (e.g. tools/camraw),

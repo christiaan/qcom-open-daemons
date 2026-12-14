@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room GNSS AIDL HAL (android.hardware.gnss V7, IGnss/default) over
+// QMI LOC on QRTR. Nothing is installed unless a product lists
+// "gnss-hal-open" in PRODUCT_PACKAGES; then the binary brings its init
+// service and its VINTF manifest fragment. See README.md.
+
+rust_defaults {
+    name: "gnss_hal_open_defaults",
+    crate_name: "gnss_hal_open",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libgnss_core_rust",
+        "liblibc",
+        "libqmi_rust",
+        "libqrtr_rust",
+    ],
+}
+
+rust_binary {
+    name: "gnss-hal-open",
+    defaults: ["gnss_hal_open_defaults"],
+    vendor: true,
+    relative_install_path: "hw",
+    rustlibs: [
+        "libbinder_rs",
+        "android.hardware.gnss-V7-rust",
+    ],
+    shared_libs: ["liblog"],
+    init_rc: ["gnss-hal-open.rc"],
+    vintf_fragments: ["gnss-hal-open.xml"],
+}
+
+// The host tests cover src/gnss.rs (the engine against a mock LOC
+// service); the binder glue (src/hal, Android only) isn't compiled for
+// the host.
+rust_test_host {
+    name: "gnss-hal-open_test",
+    defaults: ["gnss_hal_open_defaults"],
+    test_options: {
+        unit_test: true,
+    },
+}
