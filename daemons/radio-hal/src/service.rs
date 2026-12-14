@@ -52,6 +52,18 @@ impl<C: Callbacks + Send> Shared<C> {
         v
     }
 
+    /// `sendSms`: the radio's lock is held for the checks and for applying
+    /// the answer, not for the wait on the network (up to 45 s), which
+    /// would block every other request (doha_android#228).
+    pub fn send_sms(&self, smsc: &str, pdu: &str) -> (i32, ril_core::sms::SendResult) {
+        let p = match self.with(|r| r.begin_send_sms(smsc, pdu)) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        let out = p.run();
+        self.with(|r| r.finish_send_sms(out))
+    }
+
     fn wake(&self) {
         let one: u64 = 1;
         // SAFETY: writes 8 bytes from a valid u64.
@@ -158,6 +170,7 @@ fn connect() -> Clients<qrtr::Socket> {
                 nas: nas::Nas::connect(SERVICE_WAIT)?,
                 uim: uim::Uim::connect(SERVICE_WAIT)?,
                 wms: wms::Wms::connect(SERVICE_WAIT)?,
+                wms_tx: Some(wms::Wms::connect(SERVICE_WAIT)?),
             })
         })();
         match c {

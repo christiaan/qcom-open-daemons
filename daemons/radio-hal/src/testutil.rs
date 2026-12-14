@@ -26,6 +26,10 @@ pub struct MockSvc {
     once: RefCell<HashMap<u16, VecDeque<Vec<u8>>>>,
     sent: RefCell<Vec<(u16, Vec<u8>)>>,
     inbox: RefCell<VecDeque<(Addr, Vec<u8>)>>,
+    /// Request ids whose responses are kept back, see [`MockSvc::hold`].
+    held_ids: RefCell<Vec<u16>>,
+    held: RefCell<Vec<(Addr, Vec<u8>)>>,
+    idle: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl MockSvc {
@@ -36,7 +40,29 @@ impl MockSvc {
             once: RefCell::default(),
             sent: RefCell::default(),
             inbox: RefCell::default(),
+            held_ids: RefCell::default(),
+            held: RefCell::default(),
+            idle: RefCell::default(),
         })
+    }
+
+    /// Keeps back the responses to request `id` until [`MockSvc::release`]:
+    /// a modem waiting for the network.
+    pub fn hold(&self, id: u16) {
+        self.held_ids.borrow_mut().push(id);
+    }
+
+    /// Delivers the responses kept back by [`MockSvc::hold`].
+    pub fn release(&self) {
+        self.held_ids.borrow_mut().clear();
+        let held: Vec<_> = self.held.borrow_mut().drain(..).collect();
+        self.inbox.borrow_mut().extend(held);
+    }
+
+    /// Runs `f` once, the next time a client waits on this service with
+    /// nothing to read: what else happens while a request is pending.
+    pub fn on_idle(&self, f: impl FnOnce() + 'static) {
+        *self.idle.borrow_mut() = Some(Box::new(f));
     }
 
     /// Answers request `id` with these TLVs from now on (see [`ok`],
@@ -120,7 +146,11 @@ impl Transport for MockT {
             .or_else(|| s.replies.borrow().get(&req.msg_id()).cloned())
             .unwrap_or_else(|| fail(qmi::error_code::NOT_SUPPORTED, &[]));
         let resp = Message::new(MessageType::Response, req.txn_id(), req.msg_id(), tlvs).unwrap();
-        s.inbox.borrow_mut().push_back((s.addr, resp.encode()));
+        if s.held_ids.borrow().contains(&req.msg_id()) {
+            s.held.borrow_mut().push((s.addr, resp.encode()));
+        } else {
+            s.inbox.borrow_mut().push_back((s.addr, resp.encode()));
+        }
         Ok(())
     }
 
@@ -129,6 +159,12 @@ impl Transport for MockT {
         buf: &mut [u8],
         _timeout: Option<Duration>,
     ) -> io::Result<Option<(Addr, usize)>> {
+        if self.0.inbox.borrow().is_empty() {
+            let f = self.0.idle.borrow_mut().take();
+            if let Some(f) = f {
+                f();
+            }
+        }
         Ok(self.0.inbox.borrow_mut().pop_front().map(|(from, d)| {
             let n = d.len().min(buf.len());
             buf[..n].copy_from_slice(&d[..n]);
@@ -265,6 +301,7 @@ impl Modem {
             nas: nas::Nas::new(c(&self.nas)),
             uim: uim::Uim::new(c(&self.uim)),
             wms: wms::Wms::new(c(&self.wms)),
+            wms_tx: Some(wms::Wms::new(c(&self.wms))),
         }
     }
 

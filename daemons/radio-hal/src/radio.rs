@@ -22,14 +22,16 @@ use ril_core::sms::{self, GsmBroadcastConfig, MtKind, SendResult};
 use ril_core::{channel, files, iccio, modem, sim, startup};
 use ril_core::{Config, Event, Notification, RilState};
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long one QMI request may take.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long WMS Raw Send may take: the modem answers after the network's
-/// RP-ACK or RP-ERROR (TS 24.011's TR1M runs 35 to 45 s). The radio's lock
-/// is held meanwhile, as for every request.
+/// RP-ACK or RP-ERROR (TS 24.011's TR1M runs 35 to 45 s). The wait is on a
+/// WMS client of its own ([`Clients::wms_tx`]) and the radio's lock is not
+/// held meanwhile ([`Radio::begin_send_sms`]).
 pub const SMS_SEND_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// `RadioError` values this crate answers with that `ril_core::aidl`
@@ -45,6 +47,12 @@ pub struct Clients<T: Transport> {
     pub nas: nas::Nas<T>,
     pub uim: uim::Uim<T>,
     pub wms: wms::Wms<T>,
+    /// A second WMS client (own QRTR port, no indications registered)
+    /// that only does Raw Send, so that a send waiting up to
+    /// [`SMS_SEND_TIMEOUT`] for the network needn't hold the radio's lock
+    /// or the main WMS client (doha_android#228). Taken by
+    /// [`Radio::attach`]; sends are refused without one.
+    pub wms_tx: Option<wms::Wms<T>>,
 }
 
 /// Which client a readable socket belongs to.
@@ -257,6 +265,47 @@ fn log_mode(when: &str, m: &dms::OperatingMode) {
     );
 }
 
+const SEND_NONE: SendResult = SendResult {
+    message_ref: 0,
+    error_code: -1,
+};
+
+/// A `sendSms` between [`Radio::begin_send_sms`] and
+/// [`Radio::finish_send_sms`]: owns what the wait for the network needs,
+/// so that it runs without the radio's lock. Sends take the send client's
+/// mutex one at a time, in the order they get it.
+pub struct SmsSend<T: Transport> {
+    tx: Arc<Mutex<wms::Wms<T>>>,
+    pdu: Vec<u8>,
+}
+
+/// The modem's answer to a send, for [`Radio::finish_send_sms`].
+pub struct SmsSendOutcome {
+    len: usize,
+    result: Result<wms::RawSendResponse, qmi::Error>,
+}
+
+impl<T: Transport> SmsSend<T> {
+    /// Step 2: WMS Raw Send, waiting up to [`SMS_SEND_TIMEOUT`]. Call it
+    /// without holding the radio's lock.
+    pub fn run(mut self) -> SmsSendOutcome {
+        let req = wms::RawSend {
+            format: wms::format::GSM_WCDMA_POINT_TO_POINT,
+            pdu: &self.pdu,
+            link_timer: None,
+            sms_on_ims: None,
+        };
+        let len = self.pdu.len();
+        let result = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw_send(&req, SMS_SEND_TIMEOUT);
+        qmi::wipe(&mut self.pdu);
+        SmsSendOutcome { len, result }
+    }
+}
+
 /// One slot. Not thread-safe by itself: the service keeps it behind a
 /// mutex, and every method runs to completion (blocking QMI requests of
 /// at most [`TIMEOUT`] each).
@@ -265,6 +314,9 @@ pub struct Radio<T: Transport, C: Callbacks> {
     /// The last UIM card status, for planning SIM file and PIN requests.
     card: Option<uim::CardStatus>,
     clients: Option<Clients<T>>,
+    /// `clients.wms_tx`, shared with a send in flight; its mutex keeps
+    /// sends one at a time, in order.
+    sms_tx: Option<Arc<Mutex<wms::Wms<T>>>>,
     baseband: Option<String>,
     /// The last DMS operating mode seen (Get Operating Mode or Event
     /// Report), `None` while detached.
@@ -299,6 +351,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             state: RilState::new(config),
             card: None,
             clients: None,
+            sms_tx: None,
             baseband: None,
             mode: None,
             power_retry: None,
@@ -339,7 +392,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// then the operating mode, card status and SIM service provider name.
     /// The serving system and signal are asked for when the radio turns
     /// on. A failing step is logged and the next one tried.
-    pub fn attach(&mut self, clients: Clients<T>) {
+    pub fn attach(&mut self, mut clients: Clients<T>) {
+        self.sms_tx = clients.wms_tx.take().map(|w| Arc::new(Mutex::new(w)));
         self.clients = Some(clients);
         let c = self.clients.as_mut().expect("just set");
         let warn = |what: &str, r: Result<(), qmi::Error>| {
@@ -431,6 +485,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// restart): drops the clients; Android sees the radio unavailable.
     pub fn detach(&mut self) {
         self.clients = None;
+        self.sms_tx = None;
         self.power_retry = None;
         self.mode_poll = None;
         self.sms_route = SmsRoute::Unknown;
@@ -1309,46 +1364,56 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
-    /// `sendSms` and `sendSmsExpectMore`: WMS Raw Send of the SMSC field
-    /// and the TPDU (ril-core's `sms::send_payload`), answered with
-    /// `sms::send_result`.
+    /// `sendSms` and `sendSmsExpectMore`, in one go: for callers that
+    /// don't mind waiting with the radio at hand (the tests). The service
+    /// uses the three steps itself, so that the wait is outside its lock.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn send_sms(&mut self, smsc_pdu_hex: &str, pdu_hex: &str) -> (i32, SendResult) {
-        let none = SendResult {
-            message_ref: 0,
-            error_code: -1,
-        };
+        match self.begin_send_sms(smsc_pdu_hex, pdu_hex) {
+            Ok(p) => {
+                let out = p.run();
+                self.finish_send_sms(out)
+            }
+            Err(r) => r,
+        }
+    }
+
+    /// Step 1 of `sendSms` (under the radio's lock, quick): checks the
+    /// modem and SIM and encodes the WMS Raw Send of the SMSC field and
+    /// the TPDU (ril-core's `sms::send_payload`). The refusal is the
+    /// answer to give.
+    pub fn begin_send_sms(
+        &mut self,
+        smsc_pdu_hex: &str,
+        pdu_hex: &str,
+    ) -> Result<SmsSend<T>, (i32, SendResult)> {
         if let Err(e) = self
             .clients()
             .map(|_| ())
             .and_then(|()| self.card_present())
         {
             info!("SMS send refused: error {e}");
-            return (e, none);
+            return Err((e, SEND_NONE));
         }
-        let mut pdu = match sms::send_payload(smsc_pdu_hex, pdu_hex) {
+        let pdu = match sms::send_payload(smsc_pdu_hex, pdu_hex) {
             Ok(p) => p.into_inner(),
             Err(e) => {
                 info!("SMS send refused: malformed PDU");
-                return (e, none);
+                return Err((e, SEND_NONE));
             }
         };
-        let req = wms::RawSend {
-            format: wms::format::GSM_WCDMA_POINT_TO_POINT,
-            pdu: &pdu,
-            link_timer: None,
-            sms_on_ims: None,
+        let Some(tx) = self.sms_tx.clone() else {
+            return Err((error::RADIO_NOT_AVAILABLE, SEND_NONE));
         };
-        let len = pdu.len();
-        let r = self
-            .clients
-            .as_mut()
-            .map(|c| c.wms.raw_send(&req, SMS_SEND_TIMEOUT));
-        qmi::wipe(&mut pdu);
-        let Some(r) = r else {
-            return (error::RADIO_NOT_AVAILABLE, none);
-        };
+        Ok(SmsSend { tx, pdu })
+    }
+
+    /// Step 3 of `sendSms` (under the lock again): applies what the
+    /// modem's answer to [`SmsSend::run`] means.
+    pub fn finish_send_sms(&mut self, out: SmsSendOutcome) -> (i32, SendResult) {
+        let SmsSendOutcome { len, result } = out;
         self.drain();
-        let r = match r {
+        let r = match result {
             Ok(r) => r,
             Err(e) => {
                 warn!("WMS Raw Send ({len} bytes): {e}");
@@ -1357,7 +1422,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     qmi::Error::Timeout => sms::error::GENERIC_FAILURE,
                     e => radio_error_of(&e),
                 };
-                return (code, none);
+                return (code, SEND_NONE);
             }
         };
         let (e, res) = sms::send_result(&r);
@@ -2275,6 +2340,35 @@ mod tests {
         assert_eq!(r.send_sms("", "0100").0, sms::error::SMS_SEND_FAIL_RETRY);
         assert_eq!(r.send_sms("07", "01").0, sms::error::INVALID_SMS_FORMAT);
         assert_eq!(m.wms.payloads(wms::msg::RAW_SEND).len(), 3);
+    }
+
+    #[test]
+    fn send_sms_does_not_hold_the_radio() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let m = ready_sim_modem();
+        m.wms.reply(wms::msg::RAW_SEND, ok(&[0x01, 2, 0, 9, 0]));
+        m.wms.hold(wms::msg::RAW_SEND);
+        m.dms.reply(dms::msg::GET_IDS, ok(&[]));
+        // The service's mutex, as a RefCell: a second borrow while the
+        // send waits for the network would panic.
+        let radio = Rc::new(RefCell::new(m.radio()));
+        let during = Rc::new(RefCell::new(None));
+        {
+            let (radio, during, wms) = (radio.clone(), during.clone(), m.wms.clone());
+            m.wms.on_idle(move || {
+                // Pending: another request goes through, then the
+                // network answers.
+                *during.borrow_mut() = Some(radio.borrow_mut().imei().is_ok());
+                wms.release();
+            });
+        }
+        let p = radio.borrow_mut().begin_send_sms("", "0100").ok().unwrap();
+        let out = p.run();
+        assert!(during.borrow().is_some(), "no request ran during the send");
+        assert!(m.dms.sent_ids().contains(&dms::msg::GET_IDS));
+        let (e, res) = radio.borrow_mut().finish_send_sms(out);
+        assert_eq!((e, res.message_ref), (error::NONE, 9));
     }
 
     #[test]

@@ -460,7 +460,7 @@ impl RadioMessaging {
         &self,
         m: &msg::GsmSmsMessage::GsmSmsMessage,
     ) -> (i32, msg::SendSmsResult::SendSmsResult) {
-        let (e, res) = self.slot.with(|r| r.send_sms(&m.r#smscPdu, &m.r#pdu));
+        let (e, res) = self.slot.send_sms(&m.r#smscPdu, &m.r#pdu);
         (e, convert::send_sms_result(&res))
     }
 
