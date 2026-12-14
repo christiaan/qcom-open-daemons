@@ -46,7 +46,10 @@ HANDWRITTEN = {
         "setResponseFunctions", "getIccCardStatus", "iccIoForApp", "getImsiForApp",
         "supplyIccPinForApp", "supplyIccPin2ForApp", "supplyIccPukForApp",
         "supplyIccPuk2ForApp", "changeIccPinForApp", "changeIccPin2ForApp",
-        "getFacilityLockForApp", "areUiccApplicationsEnabled",
+        "getFacilityLockForApp", "setFacilityLockForApp", "areUiccApplicationsEnabled",
+        "iccOpenLogicalChannel", "iccCloseLogicalChannel",
+        "iccCloseLogicalChannelWithSessionInfo", "iccTransmitApduLogicalChannel",
+        "iccTransmitApduBasicChannel",
     },
     "IRadioNetwork": {
         "setResponseFunctions", "getVoiceRegistrationState", "getDataRegistrationState",

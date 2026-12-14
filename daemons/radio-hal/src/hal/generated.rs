@@ -147,19 +147,19 @@ impl android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSim:
         self.respond(|r| r.r#getSimPhonebookRecordsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#iccCloseLogicalChannel(&self, _arg_serial: i32, _arg_channelId: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#iccCloseLogicalChannelResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_iccCloseLogicalChannel(_arg_serial, _arg_channelId)
     }
     fn r#iccIoForApp(&self, _arg_serial: i32, _arg_iccIo: &android_hardware_radio_sim::aidl::android::hardware::radio::sim::IccIo::IccIo) -> binder::Result<()> {
         self.h_iccIoForApp(_arg_serial, _arg_iccIo)
     }
     fn r#iccOpenLogicalChannel(&self, _arg_serial: i32, _arg_aid: &str, _arg_p2: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#iccOpenLogicalChannelResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0, &[]))
+        self.h_iccOpenLogicalChannel(_arg_serial, _arg_aid, _arg_p2)
     }
     fn r#iccTransmitApduBasicChannel(&self, _arg_serial: i32, _arg_message: &android_hardware_radio_sim::aidl::android::hardware::radio::sim::SimApdu::SimApdu) -> binder::Result<()> {
-        self.respond(|r| r.r#iccTransmitApduBasicChannelResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
+        self.h_iccTransmitApduBasicChannel(_arg_serial, _arg_message)
     }
     fn r#iccTransmitApduLogicalChannel(&self, _arg_serial: i32, _arg_message: &android_hardware_radio_sim::aidl::android::hardware::radio::sim::SimApdu::SimApdu) -> binder::Result<()> {
-        self.respond(|r| r.r#iccTransmitApduLogicalChannelResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
+        self.h_iccTransmitApduLogicalChannel(_arg_serial, _arg_message)
     }
     fn r#reportStkServiceIsRunning(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#reportStkServiceIsRunningResponse(&info(_arg_serial, error::NONE)))
@@ -189,7 +189,7 @@ impl android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSim:
         self.respond(|r| r.r#setCdmaSubscriptionSourceResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#setFacilityLockForApp(&self, _arg_serial: i32, _arg_facility: &str, _arg_lockState: bool, _arg_password: &str, _arg_serviceClass: i32, _arg_appId: &str) -> binder::Result<()> {
-        self.respond(|r| r.r#setFacilityLockForAppResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0))
+        self.h_setFacilityLockForApp(_arg_serial, _arg_facility, _arg_lockState, _arg_password, _arg_serviceClass, _arg_appId)
     }
     fn r#setResponseFunctions(&self, _arg_radioSimResponse: &binder::Strong<dyn android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSimResponse::IRadioSimResponse>, _arg_radioSimIndication: &binder::Strong<dyn android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSimIndication::IRadioSimIndication>) -> binder::Result<()> {
         self.h_setResponseFunctions(_arg_radioSimResponse, _arg_radioSimIndication)
@@ -219,7 +219,7 @@ impl android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSim:
         self.respond(|r| r.r#updateSimPhonebookRecordsResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), 0))
     }
     fn r#iccCloseLogicalChannelWithSessionInfo(&self, _arg_serial: i32, _arg_sessionInfo: &android_hardware_radio_sim::aidl::android::hardware::radio::sim::SessionInfo::SessionInfo) -> binder::Result<()> {
-        self.respond(|r| r.r#iccCloseLogicalChannelWithSessionInfoResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_iccCloseLogicalChannelWithSessionInfo(_arg_serial, _arg_sessionInfo)
     }
 }
 

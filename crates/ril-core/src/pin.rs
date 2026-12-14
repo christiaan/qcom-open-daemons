@@ -2,7 +2,8 @@
 
 //! `IRadioSim` PIN requests (`supplyIccPinForApp`, `supplyIccPukForApp`,
 //! `supplyIccPin2ForApp`, `supplyIccPuk2ForApp`, `changeIccPinForApp`,
-//! `changeIccPin2ForApp`) on QMI UIM Verify, Unblock and Change PIN.
+//! `changeIccPin2ForApp`, and `setFacilityLockForApp` for "SC") on QMI
+//! UIM Verify, Unblock and Change PIN and Set PIN Protection.
 //!
 //! [`plan`] checks the codes and picks the session and PIN id; the service
 //! sends [`PinRequest::msg_id`] with [`PinRequest::payload`] through
@@ -32,6 +33,8 @@ pub enum Action<'a> {
     Unblock { puk: &'a str, new_pin: &'a str },
     /// `changeIccPin[2]ForApp`: old and new PIN.
     Change { old_pin: &'a str, new_pin: &'a str },
+    /// `setFacilityLockForApp("SC")`: turn the PIN check on or off.
+    Protect { enable: bool, pin: &'a str },
 }
 
 impl std::fmt::Debug for Action<'_> {
@@ -40,6 +43,8 @@ impl std::fmt::Debug for Action<'_> {
             Action::Supply(_) => "Supply(..)",
             Action::Unblock { .. } => "Unblock(..)",
             Action::Change { .. } => "Change(..)",
+            Action::Protect { enable: true, .. } => "Protect(on, ..)",
+            Action::Protect { enable: false, .. } => "Protect(off, ..)",
         })
     }
 }
@@ -50,6 +55,7 @@ enum Codes {
     Verify(Pin),
     Unblock { puk: Pin, new_pin: Pin },
     Change { old_pin: Pin, new_pin: Pin },
+    Protect { enable: bool, pin: Pin },
 }
 
 /// A planned PIN request. `Debug` shows the session and PIN id only.
@@ -67,6 +73,10 @@ impl PinRequest {
             Codes::Verify(p) => PinOperation::Verify(p),
             Codes::Unblock { puk, new_pin } => PinOperation::Unblock { puk, new_pin },
             Codes::Change { old_pin, new_pin } => PinOperation::Change { old_pin, new_pin },
+            Codes::Protect { enable, pin } => PinOperation::Protect {
+                enable: *enable,
+                pin,
+            },
         }
     }
 
@@ -109,6 +119,10 @@ pub fn plan(
         Action::Change { old_pin, new_pin } => Codes::Change {
             old_pin: Pin::from_pin(old_pin).ok_or(bad)?,
             new_pin: Pin::from_pin(new_pin).ok_or(bad)?,
+        },
+        Action::Protect { enable, pin } => Codes::Protect {
+            enable,
+            pin: Pin::from_pin(pin).ok_or(bad)?,
         },
     };
     let aid = parse_hex(aid_hex).ok_or(bad)?;
@@ -345,6 +359,37 @@ mod tests {
         assert_eq!(
             res(&verify, Some(error_code::INCORRECT_PIN), &[0x10, 1, 0, 2]).error,
             radio_error::INTERNAL_ERR
+        );
+    }
+
+    #[test]
+    fn protect_is_set_pin_protection() {
+        let c = card(false);
+        let a = Action::Protect {
+            enable: false,
+            pin: "1234",
+        };
+        assert!(!format!("{a:?}").contains("1234"));
+        let r = plan(&c, 0, "", Which::Pin1, a).unwrap();
+        assert_eq!(r.msg_id(), uim::msg::SET_PIN_PROTECTION);
+        // PIN TLV: PIN1, disable, "1234".
+        assert_eq!(
+            r.payload().unwrap().expose(),
+            &[0x01, 2, 0, 0, 0, 0x02, 7, 0, 1, 0, 4, b'1', b'2', b'3', b'4']
+        );
+        assert_eq!(
+            plan(
+                &c,
+                0,
+                "",
+                Which::Pin1,
+                Action::Protect {
+                    enable: true,
+                    pin: "12"
+                }
+            )
+            .unwrap_err(),
+            radio_error::INVALID_ARGUMENTS
         );
     }
 }

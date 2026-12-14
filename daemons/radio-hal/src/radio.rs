@@ -15,10 +15,10 @@ use qmi::uim;
 use qmi::{dms, nas, Message, Sensitive, Transport};
 use ril_core::aidl::{
     app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
-    SignalStrength,
+    SignalStrength, SimApdu,
 };
 use ril_core::pin::{self, Action, PinResult, Which};
-use ril_core::{files, iccio, modem, sim, startup};
+use ril_core::{channel, files, iccio, modem, sim, startup};
 use ril_core::{Config, Event, Notification, RilState};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -232,6 +232,9 @@ pub struct Radio<T: Transport, C: Callbacks> {
     mode_poll: Option<Instant>,
     /// The subscription application was ready at the last card status.
     sub_ready: bool,
+    /// Change Provisioning Session was sent for the card now present
+    /// (once per insertion; cleared when the card or the modem goes).
+    provision_sent: bool,
     thresholds: nas::SignalThresholds,
     cb: C,
 }
@@ -247,6 +250,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             power_retry: None,
             mode_poll: None,
             sub_ready: false,
+            provision_sent: false,
             thresholds: startup::signal_thresholds(),
             cb,
         }
@@ -405,11 +409,13 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     fn apply(&mut self, first: Event) {
         let mut queue = VecDeque::from([first]);
         while let Some(ev) = queue.pop_front() {
+            let card_status = matches!(ev, Event::CardStatus(_));
             match &ev {
                 Event::CardStatus(cs) => self.card = Some(cs.clone()),
                 Event::ModemGone => {
                     self.card = None;
                     self.mode = None;
+                    self.provision_sent = false;
                 }
                 Event::OperatingMode(m) => {
                     if self.mode != Some(*m) {
@@ -439,6 +445,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     _ => {}
                 }
             }
+            if card_status {
+                self.provision();
+            }
             if let Some(t) = self.state.take_iccid_request() {
                 let iccid = self.read_iccid();
                 queue.push_back(Event::Iccid(t, iccid));
@@ -456,6 +465,50 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
+    /// Activates the primary GW provisioning session on the card's USIM
+    /// (or SIM) if the modem hasn't (ril-core's
+    /// `sim::provisioning_target`). The card status indications that
+    /// follow bring the application's real state (PIN, READY).
+    fn provision(&mut self) {
+        let slot = self.state.config().slot;
+        let Some(card) = self.card.as_ref() else {
+            return;
+        };
+        let present = card
+            .cards
+            .get(slot as usize)
+            .is_some_and(|c| c.state == uim::card_state::PRESENT);
+        if !present {
+            self.provision_sent = false;
+            return;
+        }
+        if self.provision_sent {
+            return;
+        }
+        let Some((idx, app)) = sim::provisioning_target(card, slot) else {
+            return;
+        };
+        let (ty, state, aid) = (app.app_type, app.state, app.aid.clone());
+        let Some(c) = self.clients.as_mut() else {
+            return;
+        };
+        self.provision_sent = true;
+        info!(
+            "activating {} application {idx} ({}) as the primary GW session",
+            uim::app_type::name(ty),
+            uim::app_state::name(state)
+        );
+        if let Err(e) = c.uim.change_provisioning_session(
+            uim::session_type::PRIMARY_GW_PROVISIONING,
+            true,
+            channel::qmi_slot(slot),
+            &aid,
+            TIMEOUT,
+        ) {
+            warn!("UIM Change Provisioning Session: {e}");
+        }
+    }
+
     fn dispatch(&self, n: &Notification) {
         match n {
             Notification::RadioStateChanged(s) => {
@@ -464,10 +517,24 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             }
             Notification::SimStatusChanged => {
                 if let Some(cs) = self.state.card_status() {
+                    // Types, states and PIN states only: no AID, no ICCID.
+                    let apps: Vec<String> = cs
+                        .applications
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "type {} state {} pin1 {:?}",
+                                a.app_type, a.app_state, a.pin1
+                            )
+                        })
+                        .collect();
                     info!(
-                        "card state {}, {} application(s)",
+                        "card state {}, {} application(s), gsm index {}, upin {:?}: [{}]",
                         cs.card_state,
-                        cs.applications.len()
+                        cs.applications.len(),
+                        cs.gsm_umts_subscription_app_index,
+                        cs.universal_pin_state,
+                        apps.join("; ")
                     );
                 }
                 self.cb.sim_status_changed(&self.slot_status_or_absent());
@@ -733,12 +800,18 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         self.card.as_ref().ok_or(error::RADIO_NOT_AVAILABLE)
     }
 
+    /// Sends a UIM request and returns the raw response (also a QMI
+    /// failure: the caller maps it, with the card's status words).
+    fn uim_request(&mut self, id: u16, payload: &[u8]) -> Result<Message, i32> {
+        let r = self.clients()?.uim.client().request(id, payload, TIMEOUT);
+        self.drain();
+        r.map_err(|e| radio_error_of(&e))
+    }
+
     /// Sends a planned file request and returns the raw response.
     fn file_request(&mut self, req: &iccio::FileRequest) -> Result<Message, i32> {
         let (id, payload) = req.payload().map_err(|_| error::INVALID_ARGUMENTS)?;
-        let r = self.clients()?.uim.client().request(id, &payload, TIMEOUT);
-        self.drain();
-        r.map_err(|e| radio_error_of(&e))
+        self.uim_request(id, &payload)
     }
 
     /// `iccIoForApp` (reads only; see ril-core's `iccio`).
@@ -795,6 +868,109 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             Ok(m) => pin::result(&req, &m),
             Err(e) => fail(radio_error_of(&e)),
         }
+    }
+
+    /// `setFacilityLockForApp`: only "SC" (turn the SIM PIN check on or
+    /// off, UIM Set PIN Protection); call barring and FDN aren't
+    /// supported. `remaining_retries` is the PIN attempts left.
+    pub fn set_facility_lock(
+        &mut self,
+        facility: &str,
+        enable: bool,
+        password: &str,
+        aid: &str,
+    ) -> PinResult {
+        if !facility.eq_ignore_ascii_case("SC") {
+            return PinResult {
+                error: error::REQUEST_NOT_SUPPORTED,
+                remaining_retries: -1,
+            };
+        }
+        self.pin(
+            aid,
+            Which::Pin1,
+            Action::Protect {
+                enable,
+                pin: password,
+            },
+        )
+    }
+
+    /// No card, no channel: `INVALID_SIM_STATE` (`RADIO_NOT_AVAILABLE`
+    /// before UIM answered).
+    fn card_present(&self) -> Result<(), i32> {
+        let slot = self.state.config().slot as usize;
+        let c = self.qmi_card()?;
+        match c.cards.get(slot) {
+            Some(c) if c.state == uim::card_state::PRESENT => Ok(()),
+            _ => Err(error::INVALID_SIM_STATE),
+        }
+    }
+
+    /// `iccOpenLogicalChannel`: `(channel, selectResponse)`.
+    pub fn open_channel(&mut self, aid: &str, p2: i32) -> Result<(i32, Vec<u8>), i32> {
+        self.card_present()?;
+        let req = channel::open_request(self.state.config().slot, aid, p2)?;
+        let m = self.uim_request(uim::msg::OPEN_LOGICAL_CHANNEL, &req)?;
+        let r = channel::open_result(&m);
+        match &r {
+            Ok((ch, _)) => info!("logical channel {ch} open"),
+            Err(e) => info!("open logical channel: error {e}"),
+        }
+        r
+    }
+
+    /// `iccCloseLogicalChannel[WithSessionInfo]`.
+    pub fn close_channel(&mut self, ch: i32) -> i32 {
+        let req = match channel::close_request(self.state.config().slot, ch) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        match self.uim_request(uim::msg::LOGICAL_CHANNEL, &req) {
+            Ok(m) => channel::close_result(&m),
+            Err(e) => e,
+        }
+    }
+
+    /// `iccTransmitApduLogicalChannel` (`logical`) and
+    /// `iccTransmitApduBasicChannel`. A `61 xx` answer (more data
+    /// waiting) is followed by GET RESPONSE until the card is done, as a
+    /// terminal does (ISO/IEC 7816-4 section 5.3.4), so Android gets the
+    /// whole response.
+    pub fn transmit_apdu(&mut self, apdu: &SimApdu, logical: bool) -> (i32, IccIoResult) {
+        const MAX_GET_RESPONSE: usize = 16;
+        if let Err(e) = self.card_present() {
+            return (e, IccIoResult::default());
+        }
+        let slot = self.state.config().slot;
+        let ch = if logical {
+            apdu.session_id.clamp(0, 19) as u8
+        } else {
+            0
+        };
+        let mut data: Vec<u8> = Vec::new();
+        let mut cmd = apdu.clone();
+        for _ in 0..=MAX_GET_RESPONSE {
+            let res = channel::apdu_request(slot, &cmd, logical)
+                .and_then(|p| self.uim_request(uim::msg::SEND_APDU, p.expose()))
+                .and_then(|m| channel::apdu_response(&m));
+            let (part, sw1, sw2) = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    qmi::wipe(&mut data);
+                    return (e, IccIoResult::default());
+                }
+            };
+            data.extend_from_slice(part.expose());
+            if sw1 != 0x61 {
+                let r = channel::icc_io_result(&data, sw1, sw2);
+                qmi::wipe(&mut data);
+                return (error::NONE, r);
+            }
+            cmd = channel::get_response(ch, sw2);
+        }
+        qmi::wipe(&mut data);
+        (error::SIM_ERR, IccIoResult::default())
     }
 
     /// `getFacilityLockForApp`: only "SC" (the SIM PIN lock), answered
@@ -897,6 +1073,7 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use qmi::error_code;
+    use qmi::uim::{app_state, pin_state};
     use ril_core::aidl::RegState;
 
     #[test]
@@ -1347,6 +1524,179 @@ mod tests {
         m.uim.reply(uim::msg::READ_TRANSPARENT, ok(&f));
         let imsi = r.imsi(&hex(USIM_AID)).unwrap();
         assert_eq!(imsi.expose(), "204041234567890");
+    }
+
+    #[test]
+    fn unprovisioned_usim_is_activated() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        // doha's modem (doha_android#222): USIM detected, no GW session.
+        let detected = (app_state::DETECTED, pin_state::NOT_INITIALIZED);
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv_gw(Some(detected), 0xffff)),
+        );
+        m.uim.reply(uim::msg::CHANGE_PROVISIONING_SESSION, ok(&[]));
+        let mut r = m.radio();
+        // Session change: primary GW, activate; application: slot 1, AID.
+        let mut want = vec![0x01, 2, 0, 0, 1, 0x10, 2 + USIM_AID.len() as u8, 0, 1];
+        want.push(USIM_AID.len() as u8);
+        want.extend_from_slice(USIM_AID);
+        assert_eq!(
+            m.uim.payloads(uim::msg::CHANGE_PROVISIONING_SESSION),
+            vec![want]
+        );
+        let cs = r.card_status().unwrap();
+        assert_eq!(cs.gsm_umts_subscription_app_index, -1);
+        // The modem activates it: PIN needed, then ready.
+        m.uim.indicate(
+            uim::msg::CARD_STATUS,
+            &card_status_tlv_gw(Some(USIM_PIN), 0x0000),
+        );
+        r.process(Svc::Uim);
+        let cs = r.card_status().unwrap();
+        assert_eq!(cs.gsm_umts_subscription_app_index, 0);
+        assert_eq!(cs.applications[0].app_state, app::STATE_PIN);
+        assert_eq!(cs.applications[0].pin1, PinState::EnabledNotVerified);
+        m.uim.indicate(
+            uim::msg::CARD_STATUS,
+            &card_status_tlv_gw(Some(USIM_READY), 0x0000),
+        );
+        r.process(Svc::Uim);
+        assert_eq!(
+            r.card_status().unwrap().applications[0].app_state,
+            app::STATE_READY
+        );
+        // Sent once per insertion; again after the card comes back.
+        m.uim.indicate(
+            uim::msg::CARD_STATUS,
+            &card_status_tlv_gw(Some(detected), 0xffff),
+        );
+        r.process(Svc::Uim);
+        assert_eq!(
+            m.uim.payloads(uim::msg::CHANGE_PROVISIONING_SESSION).len(),
+            1
+        );
+        m.uim
+            .indicate(uim::msg::CARD_STATUS, &card_status_tlv(None));
+        r.process(Svc::Uim);
+        m.uim.indicate(
+            uim::msg::CARD_STATUS,
+            &card_status_tlv_gw(Some(detected), 0xffff),
+        );
+        r.process(Svc::Uim);
+        assert_eq!(
+            m.uim.payloads(uim::msg::CHANGE_PROVISIONING_SESSION).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn provisioned_usim_is_left_alone() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        let _r = m.radio();
+        assert!(m
+            .uim
+            .payloads(uim::msg::CHANGE_PROVISIONING_SESSION)
+            .is_empty());
+    }
+
+    #[test]
+    fn sim_pin_lock_on_off() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        let mut r = m.radio();
+        m.uim.reply(uim::msg::SET_PIN_PROTECTION, ok(&[]));
+        let p = r.set_facility_lock("SC", true, "1234", "");
+        assert_eq!(p.error, error::NONE);
+        let (_, payload) = m.uim.last(uim::msg::SET_PIN_PROTECTION);
+        assert_eq!(
+            &payload[5..],
+            &[0x02, 7, 0, 1, 1, 4, b'1', b'2', b'3', b'4']
+        );
+        m.uim.reply(
+            uim::msg::SET_PIN_PROTECTION,
+            fail(error_code::INCORRECT_PIN, &[0x10, 2, 0, 1, 10]),
+        );
+        let p = r.set_facility_lock("SC", false, "0000", "");
+        assert_eq!(
+            (p.error, p.remaining_retries),
+            (error::PASSWORD_INCORRECT, 1)
+        );
+        let p = r.set_facility_lock("AO", true, "0000", "");
+        assert_eq!(p.error, error::REQUEST_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn logical_channel_and_apdus() {
+        let m = Modem::new();
+        m.dms
+            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 1]));
+        m.uim.reply(
+            uim::msg::GET_CARD_STATUS,
+            ok(&card_status_tlv(Some(USIM_READY))),
+        );
+        let mut r = m.radio();
+        // ARA-M isn't on the card.
+        m.uim.reply(
+            uim::msg::OPEN_LOGICAL_CHANNEL,
+            fail(error_code::INTERNAL, &[0x11, 2, 0, 0x6a, 0x82]),
+        );
+        assert_eq!(
+            r.open_channel("A00000015141434C00", 0),
+            Err(error::NO_SUCH_ELEMENT)
+        );
+        m.uim.reply(
+            uim::msg::OPEN_LOGICAL_CHANNEL,
+            ok(&[0x10, 1, 0, 1, 0x11, 2, 0, 0x90, 0x00, 0x12, 1, 0, 0]),
+        );
+        assert_eq!(
+            r.open_channel("A000000063504B43532D3135", 4),
+            Ok((1, vec![0x90, 0x00]))
+        );
+        // READ BINARY answered 61 04, then GET RESPONSE brings the rest.
+        m.uim
+            .reply_once(uim::msg::SEND_APDU, ok(&[0x10, 4, 0, 2, 0, 0x61, 0x04]));
+        m.uim.reply_once(
+            uim::msg::SEND_APDU,
+            ok(&[0x10, 8, 0, 6, 0, 0x30, 0x02, 0x04, 0x00, 0x90, 0x00]),
+        );
+        let apdu = SimApdu {
+            session_id: 1,
+            cla: 0x00,
+            instruction: 0xb0,
+            p1: 0,
+            p2: 0,
+            p3: 0,
+            data: Sensitive::new(String::new()),
+        };
+        let (e, res) = r.transmit_apdu(&apdu, true);
+        assert_eq!(e, error::NONE);
+        assert_eq!((res.sw1, res.sw2), (0x90, 0x00));
+        assert_eq!(res.sim_response.expose(), "30020400");
+        let sent = m.uim.payloads(uim::msg::SEND_APDU);
+        // APDU TLV: length, then CLA with channel 1.
+        assert_eq!(&sent[0][4..12], &[0x02, 7, 0, 5, 0, 0x01, 0xb0, 0x00]);
+        assert_eq!(&sent[1][9..14], &[0x01, 0xc0, 0x00, 0x00, 0x04]);
+        m.uim.reply(uim::msg::LOGICAL_CHANNEL, ok(&[]));
+        assert_eq!(r.close_channel(1), error::NONE);
+        assert_eq!(
+            m.uim.last(uim::msg::LOGICAL_CHANNEL).1,
+            vec![0x01, 1, 0, 1, 0x11, 1, 0, 1]
+        );
+        assert_eq!(r.close_channel(0), error::INVALID_ARGUMENTS);
     }
 
     #[test]

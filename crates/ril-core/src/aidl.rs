@@ -207,6 +207,8 @@ pub mod radio_error {
     pub const NONE: i32 = 0;
     pub const RADIO_NOT_AVAILABLE: i32 = 1;
     pub const PASSWORD_INCORRECT: i32 = 3;
+    pub const MISSING_RESOURCE: i32 = 16;
+    pub const NO_SUCH_ELEMENT: i32 = 17;
     pub const SIM_PIN2: i32 = 4;
     pub const SIM_PUK2: i32 = 5;
     pub const REQUEST_NOT_SUPPORTED: i32 = 6;
@@ -234,6 +236,24 @@ pub struct IccIo {
     pub p3: i32,
     /// The application's AID in hex; empty for card-level files.
     pub aid: String,
+}
+
+/// `android.hardware.radio.sim.SimApdu`: an APDU for
+/// `iccTransmitApdu{Basic,Logical}Channel`. `isEs10` isn't mirrored (no
+/// eUICC).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SimApdu {
+    /// The logical channel (0 for the basic channel).
+    pub session_id: i32,
+    pub cla: i32,
+    pub instruction: i32,
+    pub p1: i32,
+    pub p2: i32,
+    /// Lc or Le; negative for a 4-byte APDU (no P3).
+    pub p3: i32,
+    /// Command data in hex. [`Sensitive`]: it can carry anything written to
+    /// the card.
+    pub data: Sensitive<String>,
 }
 
 /// `android.hardware.radio.sim.IccIoResult`.

@@ -83,6 +83,18 @@ pub fn icc_io(io: &sim::IccIo::IccIo) -> m::IccIo {
     }
 }
 
+pub fn sim_apdu(a: &sim::SimApdu::SimApdu) -> m::SimApdu {
+    m::SimApdu {
+        session_id: a.r#sessionId,
+        cla: a.r#cla,
+        instruction: a.r#instruction,
+        p1: a.r#p1,
+        p2: a.r#p2,
+        p3: a.r#p3,
+        data: qmi::Sensitive::new(a.r#data.clone()),
+    }
+}
+
 pub fn icc_io_result(r: &m::IccIoResult) -> sim::IccIoResult::IccIoResult {
     sim::IccIoResult::IccIoResult {
         r#sw1: r.sw1,

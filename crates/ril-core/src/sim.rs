@@ -168,6 +168,35 @@ pub fn card_status(
     out
 }
 
+/// The application on card `slot` to activate as the primary GW
+/// provisioning session, as `(index, application)`: the first USIM, else
+/// the first SIM. `None` when the card isn't present, a GW provisioning
+/// session (primary or secondary) is already on this card, or the card
+/// has no 3GPP application (or only rejected ones).
+///
+/// Modems differ in who picks the subscription: some activate it
+/// themselves, others (doha's, doha_android#222) report the application
+/// `DETECTED`, PIN state unknown and no GW index until the host sends
+/// Change Provisioning Session. Without that Android never sees a
+/// subscription application and keeps the SIM `NOT_READY`.
+pub fn provisioning_target(qmi: &uim::CardStatus, slot: u8) -> Option<(usize, &uim::Application)> {
+    let card = qmi.cards.get(slot as usize)?;
+    if card.state != card_state::PRESENT {
+        return None;
+    }
+    let on_card = |i: uim::AppIndex| i.get().is_some_and(|(c, _)| c == slot);
+    if on_card(qmi.index_gw_primary) || on_card(qmi.index_gw_secondary) {
+        return None;
+    }
+    let usable = |a: &uim::Application| a.state != app_state::ILLEGAL;
+    [app_type::USIM, app_type::SIM].iter().find_map(|&t| {
+        card.applications
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.app_type == t && usable(a))
+    })
+}
+
 /// The ICCID digits from the contents of EF ICCID (0x2FE2): BCD with the
 /// two digits of each byte swapped, padded with 0xF. `None` if the file
 /// holds no digits or a nibble other than a digit or the trailing padding.
@@ -311,6 +340,50 @@ pub(crate) mod tests {
 
     fn parse(m: &Message) -> uim::CardStatus {
         uim::CardStatus::parse(m).unwrap()
+    }
+
+    #[test]
+    fn provisioning_target_picks_usim() {
+        let usim = || {
+            app_bytes(
+                app_type::USIM,
+                app_state::DETECTED,
+                (0, 0),
+                USIM_AID,
+                pin_state::NOT_INITIALIZED,
+            )
+        };
+        let sim = app_bytes(app_type::SIM, app_state::DETECTED, (0, 0), &[], 0);
+        // Not provisioned: SIM first in the list, the USIM is picked.
+        let m = card_status_msg(
+            MessageType::Indication,
+            0xffff,
+            &[(card_state::PRESENT, vec![sim.clone(), usim()])],
+        );
+        let cs = parse(&m);
+        let (i, a) = provisioning_target(&cs, 0).unwrap();
+        assert_eq!((i, a.app_type), (1, app_type::USIM));
+        assert!(provisioning_target(&cs, 1).is_none());
+        // A 2G-only card: the SIM.
+        let m = card_status_msg(
+            MessageType::Indication,
+            0xffff,
+            &[(card_state::PRESENT, vec![sim])],
+        );
+        assert_eq!(provisioning_target(&parse(&m), 0).unwrap().0, 0);
+        // Already provisioned, or no card.
+        let m = card_status_msg(
+            MessageType::Indication,
+            0x0000,
+            &[(card_state::PRESENT, vec![usim()])],
+        );
+        assert!(provisioning_target(&parse(&m), 0).is_none());
+        let m = card_status_msg(
+            MessageType::Indication,
+            0xffff,
+            &[(card_state::ABSENT, vec![])],
+        );
+        assert!(provisioning_target(&parse(&m), 0).is_none());
     }
 
     #[test]

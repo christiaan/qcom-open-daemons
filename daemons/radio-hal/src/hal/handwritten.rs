@@ -285,6 +285,80 @@ impl RadioSim {
         self.respond(|r| r.r#getFacilityLockForAppResponse(&info(serial, e), v))
     }
 
+    pub(super) fn h_setFacilityLockForApp(
+        &self,
+        serial: i32,
+        facility: &str,
+        lock_state: bool,
+        password: &str,
+        _service_class: i32,
+        app_id: &str,
+    ) -> binder::Result<()> {
+        let p = self
+            .slot
+            .with(|r| r.set_facility_lock(facility, lock_state, password, app_id));
+        self.respond(|r| {
+            r.r#setFacilityLockForAppResponse(&info(serial, p.error), p.remaining_retries)
+        })
+    }
+
+    pub(super) fn h_iccOpenLogicalChannel(
+        &self,
+        serial: i32,
+        aid: &str,
+        p2: i32,
+    ) -> binder::Result<()> {
+        let (e, ch, select) = match self.slot.with(|r| r.open_channel(aid, p2)) {
+            Ok((ch, s)) => (error::NONE, ch, s),
+            Err(e) => (e, 0, Vec::new()),
+        };
+        self.respond(|r| r.r#iccOpenLogicalChannelResponse(&info(serial, e), ch, &select))
+    }
+
+    // The deprecated close (Android still calls it on HALs before 2.2).
+    #[allow(deprecated)]
+    pub(super) fn h_iccCloseLogicalChannel(&self, serial: i32, channel: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.close_channel(channel));
+        self.respond(|r| r.r#iccCloseLogicalChannelResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_iccCloseLogicalChannelWithSessionInfo(
+        &self,
+        serial: i32,
+        s: &sim::SessionInfo::SessionInfo,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.close_channel(s.r#sessionId));
+        self.respond(|r| r.r#iccCloseLogicalChannelWithSessionInfoResponse(&info(serial, e)))
+    }
+
+    fn transmit(
+        &self,
+        a: &sim::SimApdu::SimApdu,
+        logical: bool,
+    ) -> (i32, sim::IccIoResult::IccIoResult) {
+        let a = convert::sim_apdu(a);
+        let (e, res) = self.slot.with(|r| r.transmit_apdu(&a, logical));
+        (e, convert::icc_io_result(&res))
+    }
+
+    pub(super) fn h_iccTransmitApduLogicalChannel(
+        &self,
+        serial: i32,
+        a: &sim::SimApdu::SimApdu,
+    ) -> binder::Result<()> {
+        let (e, res) = self.transmit(a, true);
+        self.respond(|r| r.r#iccTransmitApduLogicalChannelResponse(&info(serial, e), &res))
+    }
+
+    pub(super) fn h_iccTransmitApduBasicChannel(
+        &self,
+        serial: i32,
+        a: &sim::SimApdu::SimApdu,
+    ) -> binder::Result<()> {
+        let (e, res) = self.transmit(a, false);
+        self.respond(|r| r.r#iccTransmitApduBasicChannelResponse(&info(serial, e), &res))
+    }
+
     pub(super) fn h_areUiccApplicationsEnabled(&self, serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#areUiccApplicationsEnabledResponse(&info(serial, error::NONE), true))
     }

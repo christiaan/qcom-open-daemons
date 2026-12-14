@@ -45,6 +45,7 @@
 //! used.
 
 pub mod aidl;
+pub mod channel;
 pub mod files;
 pub mod iccio;
 pub mod modem;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! QMI UIM (User Identity Module service, 0x0b): card and application
-//! status and its indication, elementary file reads (Read Transparent,
-//! Read Record, Get File Attributes) and PIN operations (Verify, Unblock,
-//! Change).
+//! status and its indication, provisioning session activation (Change
+//! Provisioning Session), elementary file reads (Read Transparent, Read
+//! Record, Get File Attributes), PIN operations (Verify, Unblock, Change,
+//! Set PIN Protection) and logical channels (Open Logical Channel, Send
+//! APDU, Logical Channel to close).
 //!
 //! Message and TLV ids from libqmi's `data/qmi-service-uim.json`; enum
 //! values from libqmi's published API documentation. Card status holds no
@@ -26,11 +28,17 @@ pub mod msg {
     pub const READ_TRANSPARENT: u16 = 0x0020;
     pub const READ_RECORD: u16 = 0x0021;
     pub const GET_FILE_ATTRIBUTES: u16 = 0x0024;
+    pub const SET_PIN_PROTECTION: u16 = 0x0025;
     pub const VERIFY_PIN: u16 = 0x0026;
     pub const UNBLOCK_PIN: u16 = 0x0027;
     pub const CHANGE_PIN: u16 = 0x0028;
     pub const REGISTER_EVENTS: u16 = 0x002e;
     pub const GET_CARD_STATUS: u16 = 0x002f;
+    pub const CHANGE_PROVISIONING_SESSION: u16 = 0x0038;
+    pub const SEND_APDU: u16 = 0x003b;
+    /// Closes a logical channel (opening has its own message).
+    pub const LOGICAL_CHANNEL: u16 = 0x003f;
+    pub const OPEN_LOGICAL_CHANNEL: u16 = 0x0042;
     /// Indication.
     pub const CARD_STATUS: u16 = 0x0032;
 }
@@ -415,6 +423,8 @@ pub enum PinOperation<'a> {
     Unblock { puk: &'a Pin, new_pin: &'a Pin },
     /// Change PIN: the current PIN and the new one.
     Change { old_pin: &'a Pin, new_pin: &'a Pin },
+    /// Set PIN Protection: turn the PIN check on or off, with the PIN.
+    Protect { enable: bool, pin: &'a Pin },
 }
 
 impl PinOperation<'_> {
@@ -423,6 +433,7 @@ impl PinOperation<'_> {
             PinOperation::Verify(_) => msg::VERIFY_PIN,
             PinOperation::Unblock { .. } => msg::UNBLOCK_PIN,
             PinOperation::Change { .. } => msg::CHANGE_PIN,
+            PinOperation::Protect { .. } => msg::SET_PIN_PROTECTION,
         }
     }
 }
@@ -475,7 +486,7 @@ pub fn get_file_attributes_request(
         .finish()
 }
 
-/// Verify, Unblock or Change PIN request for `pin_id` ([`pin_id`]). The
+/// Verify, Unblock, Change PIN or Set PIN Protection request for `pin_id` ([`pin_id`]). The
 /// payload holds the PIN, so it's [`Sensitive`].
 pub fn pin_request(
     session: &Session,
@@ -498,11 +509,142 @@ pub fn pin_request(
                 old_pin.encode(o)?;
                 new_pin.encode(o)
             }
+            PinOperation::Protect { enable, pin } => {
+                o.push(enable as u8);
+                pin.encode(o)
+            }
         }
     });
     let out = w.finish();
     w.wipe();
     out.map(Sensitive::new)
+}
+
+/// Change Provisioning Session request: activate (or deactivate)
+/// `session_type` (a `*_PROVISIONING` [`session_type`]) on the application
+/// `aid` of `slot` (QMI's slot number, from 1). On a modem that doesn't
+/// pick the subscription application itself, the card status shows the
+/// application `DETECTED` and no primary GW index until this is sent.
+pub fn change_provisioning_session_request(
+    session_type: u8,
+    activate: bool,
+    slot: u8,
+    aid: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut w = TlvWriter::new();
+    w.put_with(0x01, |o| {
+        o.push(session_type);
+        o.push(activate as u8);
+        Ok(())
+    });
+    if activate {
+        w.put_with(0x10, |o| {
+            o.push(slot);
+            crate::tlv::encode_var_array(o, aid, LenPrefix::U8)
+        });
+    }
+    w.finish()
+}
+
+/// `QmiUimFileControlInformation`: what Open Logical Channel asks the
+/// card's SELECT to return.
+pub mod fci {
+    pub const NO_DATA: u8 = 0;
+    pub const FCP: u8 = 1;
+    pub const FCI: u8 = 2;
+    pub const FCI_WITH_INTERFACES: u8 = 3;
+    pub const FMD: u8 = 4;
+}
+
+/// Open Logical Channel request: a channel on `slot` (from 1) with the
+/// application `aid` selected on it (no AID TLV for an empty one), asking
+/// for `fci` ([`fci`]) if given.
+pub fn open_logical_channel_request(
+    slot: u8,
+    aid: &[u8],
+    fci: Option<u8>,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut w = TlvWriter::new();
+    w.put(0x01, &slot);
+    if !aid.is_empty() {
+        w.put_var_array(0x10, aid, LenPrefix::U8);
+    }
+    if let Some(f) = fci {
+        w.put(0x11, &f);
+    }
+    w.finish()
+}
+
+/// Logical Channel request closing `channel` on `slot` (from 1).
+pub fn close_logical_channel_request(slot: u8, channel: u8) -> Result<Vec<u8>, EncodeError> {
+    TlvWriter::new()
+        .put(0x01, &slot)
+        .put(0x11, &channel)
+        .finish()
+}
+
+/// Send APDU request: `apdu` (a whole command APDU) to `slot` (from 1), on
+/// logical `channel` if given, else the basic channel.
+pub fn send_apdu_request(
+    slot: u8,
+    apdu: &[u8],
+    channel: Option<u8>,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut w = TlvWriter::new();
+    w.put(0x01, &slot).put_with(0x02, |o| {
+        crate::tlv::encode_var_array(o, apdu, LenPrefix::U16)
+    });
+    if let Some(c) = channel {
+        w.put(0x10, &c);
+    }
+    w.finish()
+}
+
+/// Open Logical Channel (or Logical Channel) response. A failure decodes
+/// too: the card's status words tell why (e.g. `6A 82`, no such
+/// application).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalChannelResponse {
+    pub result: ResponseResult,
+    /// TLV 0x10.
+    pub channel: Option<u8>,
+    /// TLV 0x11.
+    pub card_result: Option<CardResult>,
+    /// TLV 0x12: the card's answer to SELECT (FCP or FCI), without
+    /// status words.
+    pub select_response: Option<Vec<u8>>,
+}
+
+impl LogicalChannelResponse {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        Ok(LogicalChannelResponse {
+            result: m.result()?,
+            channel: m.get(0x10)?,
+            card_result: m.get(0x11)?,
+            select_response: m
+                .decode_tlv(0x12, |r| Ok(r.prefixed_bytes(LenPrefix::U8)?.to_vec()))?,
+        })
+    }
+}
+
+/// Send APDU response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApduResponse {
+    pub result: ResponseResult,
+    /// TLV 0x10: the response APDU, data then SW1 SW2. [`Sensitive`]: it
+    /// can carry any file's contents.
+    pub response: Option<Sensitive<Vec<u8>>>,
+}
+
+impl ApduResponse {
+    pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+        Ok(ApduResponse {
+            result: m.result()?,
+            response: m
+                .decode_tlv(0x10, |r| Ok(r.prefixed_bytes(LenPrefix::U16)?.to_vec()))?
+                .map(Sensitive::new),
+        })
+    }
 }
 
 /// Read Transparent or Read Record response.
@@ -709,6 +851,22 @@ impl<T: Transport> Uim<T> {
             .client
             .request(msg::GET_FILE_ATTRIBUTES, &req, timeout)?;
         Ok(FileAttributesResponse::parse(&m)?)
+    }
+
+    /// Change Provisioning Session (see
+    /// [`change_provisioning_session_request`]).
+    pub fn change_provisioning_session(
+        &mut self,
+        session_type: u8,
+        activate: bool,
+        slot: u8,
+        aid: &[u8],
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let req = change_provisioning_session_request(session_type, activate, slot, aid)?;
+        self.client
+            .call(msg::CHANGE_PROVISIONING_SESSION, &req, timeout)?;
+        Ok(())
     }
 
     /// Verify, Unblock or Change PIN. A wrong PIN is not an `Err`: the

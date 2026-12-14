@@ -13,7 +13,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 |---|---|
 | `IRadioConfig/default` | `getSimSlotsStatus` (card state, ICCID), `getPhoneCapability` (1 modem, 1 data, 1 voice), `getNumOfLiveModems` 1, `getHalDeviceCapabilities` (full set); `simSlotsStatusChanged` |
 | `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
-| `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `areUiccApplicationsEnabled`; `simStatusChanged` |
+| `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
 | `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`; `networkStateChanged`, `currentSignalStrength` |
 | `IRadioData/slot1` | stub: **`setupDataCall` always fails** (`REQUEST_NOT_SUPPORTED`), `getDataCallList` is empty. Mobile data is off by construction until M9d. |
 | `IRadioMessaging/slot1` | stub (SMS is M9b) |

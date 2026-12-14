@@ -256,8 +256,14 @@ pub const USIM_PIN: AppSpec = (
 /// Card Status TLV 0x10: one slot, absent, or present with one USIM that
 /// is the primary GW application.
 pub fn card_status_tlv(app: Option<AppSpec>) -> Vec<u8> {
-    let mut v = Vec::new();
     let gw: u16 = if app.is_some() { 0x0000 } else { 0xffff };
+    card_status_tlv_gw(app, gw)
+}
+
+/// [`card_status_tlv`] with the primary GW index `gw` (0xffff: the modem
+/// hasn't provisioned the USIM).
+pub fn card_status_tlv_gw(app: Option<AppSpec>, gw: u16) -> Vec<u8> {
+    let mut v = Vec::new();
     v.extend_from_slice(&gw.to_le_bytes());
     v.extend_from_slice(&[0xff; 6]);
     v.push(1);
