@@ -6,7 +6,7 @@
 //! sensor power-up and register lists, CSIPHY 2 / CSID 2 / ISPIF, and the
 //! VFE0 RDI0 write master into a dma-buf the program allocated itself.
 //!
-//! Written only from doha_android/docs/clean-room/camera-raw.md and the
+//! Written only from doha-mainline/docs/clean-room/camera-raw.md and the
 //! kernel's UAPI headers and GPL driver source. Section numbers in the
 //! comments ("doc 8.3") refer to that document.
 

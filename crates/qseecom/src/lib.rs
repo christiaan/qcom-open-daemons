@@ -10,7 +10,7 @@
 //! - [`Backend`]: the kernel interface that loads and finds TAs. The one
 //!   implemented so far, [`Legacy`], is the downstream Qualcomm
 //!   `/dev/qseecom` char device of msm-4.14 kernels. A mainline backend
-//!   (see `doha_android/docs/clean-room/MAINLINE-ANALYSIS.md`, "ion and
+//!   (see `doha-mainline/docs/clean-room/MAINLINE-ANALYSIS.md`, "ion and
 //!   qseecom", Route A) can implement the same traits later.
 //! - [`Session`]: one loaded TA with its shared buffer, for
 //!   [`Session::send_cmd`] and [`Session::send_modified_cmd`] (a command
@@ -28,7 +28,7 @@
 //! mainline `include/uapi/linux/dma-heap.h` and `dma-buf.h`; the split
 //! image format (`.mdt` plus `.bNN`) from the kernel's own firmware
 //! loader in `qseecom.c`; and the clean-room interface document
-//! `doha_android/docs/clean-room/fingerprint-fpc.md`. No code was copied.
+//! `doha-mainline/docs/clean-room/fingerprint-fpc.md`. No code was copied.
 //!
 //! The ABI structures ([`uapi`]) and the image loader ([`image`]) build on
 //! every host so they can be tested anywhere. Everything that touches a

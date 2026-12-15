@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `netmgrd-open`: an open replacement for Qualcomm's `netmgrd`, written
-//! from the layer-2 interface document `doha_android/docs/clean-room/netmgrd.md`
+//! from the layer-2 interface document `doha-mainline/docs/clean-room/netmgrd.md`
 //! and public specifications (libqmi's QMI definitions, the Linux UAPI
 //! headers `if_link.h` and msm-4.14's `msm_rmnet.h`). See README.md.
 //!

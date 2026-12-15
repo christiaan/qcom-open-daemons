@@ -3,7 +3,7 @@
 Open replacement for Qualcomm's `/vendor/bin/netmgrd`, the data-path
 manager that tells the modem how the AP data pipe is set up and creates the
 rmnet MAP-mux netdevs a data call runs on. Written only from the layer-2
-document `doha_android/docs/clean-room/netmgrd.md` ("the doc" below) and
+document `doha-mainline/docs/clean-room/netmgrd.md` ("the doc" below) and
 public specifications: libqmi's QMI definitions, the Linux UAPI headers
 (`if_link.h`; msm-4.14's `msm_rmnet.h` and `rmnet_config.h`), mainline
 `drivers/net/ipa` behaviour. See the repository README for the clean-room

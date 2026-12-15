@@ -2,7 +2,7 @@
 
 //! Walking sysfs and filling a [`DevInfo`].
 //!
-//! Behaviour from `doha_android/docs/clean-room/libmdmdetect.md`
+//! Behaviour from `doha-mainline/docs/clean-room/libmdmdetect.md`
 //! ("Library side"), sysfs ABI from the downstream msm-4.14
 //! `drivers/soc/qcom/subsystem_restart.c` (bus `msm_subsys`, attribute
 //! `name`, char device `/dev/subsys_<name>`) and mainline

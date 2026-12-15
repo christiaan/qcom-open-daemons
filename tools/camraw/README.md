@@ -8,7 +8,7 @@ CSID 2 → ISPIF → VFE0 RDI0 and receives one 2880x2160 RAW10 frame in an
 ion buffer it allocated itself. No HAL, no Qualcomm camera library, no
 VFE register writes. It's a test tool, not a daemon.
 
-Written only from `doha_android/docs/clean-room/camera-raw.md` (the
+Written only from `doha-mainline/docs/clean-room/camera-raw.md` (the
 layer-2 description; section numbers in the code refer to it), the doha
 kernel's UAPI headers and its GPL camera_v2 driver source.
 
@@ -16,9 +16,8 @@ kernel's UAPI headers and its GPL camera_v2 driver source.
 
 The sensor register lists (`00-stop-stream-setting.tsv` ..
 `06-stream-off.tsv`) are the vendor's sensor tuning, captured from the
-I2C write ioctls. **They live only in the private
-`doha_android/docs/clean-room/camera-raw/` and are loaded at run time;
-never add them to this repository.** Owner decision 2026-12-01: this
+I2C write ioctls. **They stay private (not in doha-mainline either) and are loaded at
+run time; never add them to this repository.** Owner decision 2026-12-01: this
 repository must not be published anywhere public while it contains them.
 The code itself contains no register values except the standard SMIA
 exposure registers of `--exposure`.
@@ -61,7 +60,7 @@ note), plus bionic's sanitized generic Linux headers.
 
 ```
 adb push target/armv7-linux-androideabi/release/camraw /data/local/tmp/camraw/
-adb push <doha_android>/docs/clean-room/camera-raw/*.tsv /data/local/tmp/camraw/
+adb push <private camera-raw tables>/*.tsv /data/local/tmp/camraw/
 adb shell stop vendor.camera-provider-2-4
 adb shell /data/local/tmp/camraw/camraw [--exposure 0x2A12:0x2A0A:0x0200]
 adb pull /data/local/tmp/camraw/frame.raw10

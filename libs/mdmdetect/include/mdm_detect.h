@@ -3,7 +3,7 @@
  * Open header for libmdmdetect.so: which modems and remote processors the
  * board has.
  *
- * Written from doha_android/docs/clean-room/libmdmdetect.md. The layout
+ * Written from doha-mainline/docs/clean-room/libmdmdetect.md. The layout
  * matches the vendor library's, which existing vendor binaries are built
  * against. struct dev_info, num_modems, mdm_list, type, MDM_TYPE_EXTERNAL,
  * MAX_NAME_LEN and get_system_info are the publicly known names; the other

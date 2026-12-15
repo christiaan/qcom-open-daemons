@@ -6,7 +6,7 @@
 //! `pm-proxy`, `rmt_storage`, `cnss-daemon`, and `libdsutils` users) call
 //! `get_system_info()` to learn which modems and remote processors the board
 //! has. This library answers the same way the closed one does, as described
-//! in `doha_android/docs/clean-room/libmdmdetect.md`:
+//! in `doha-mainline/docs/clean-room/libmdmdetect.md`:
 //!
 //! - On the downstream 4.14 kernel it walks
 //!   `/sys/bus/msm_subsys/devices/*/name` and reports every `modem*`

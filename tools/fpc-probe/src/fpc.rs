@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The parts of the HAL ↔ `fpctzapp` protocol this probe needs, from
-//! `doha_android/docs/clean-room/fingerprint-fpc.md` sections A and C.
+//! `doha-mainline/docs/clean-room/fingerprint-fpc.md` sections A and C.
 //!
 //! Transport: a 64-byte request in the shared buffer whose word 0 is the
 //! command buffer's length and word 1 its physical address (patched in by

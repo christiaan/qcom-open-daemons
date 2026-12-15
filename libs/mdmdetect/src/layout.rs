@@ -2,7 +2,7 @@
 
 //! The C structs filled by `get_system_info`.
 //!
-//! Layout from `doha_android/docs/clean-room/libmdmdetect.md` ("Struct
+//! Layout from `doha-mainline/docs/clean-room/libmdmdetect.md` ("Struct
 //! layout"): only `int` and fixed `char` arrays, no pointers, so it is the
 //! same on arm64 and arm32. The vendor callers are already compiled against
 //! it, so every size and offset is checked at compile time below. The

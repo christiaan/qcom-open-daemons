@@ -30,8 +30,9 @@ the FPC fingerprint TA and reads its build info.
 
 This code is written **only** from:
 
-- the interface documents in `doha_android/docs/clean-room/` (private
-  repo; the documenting side of the clean room), and
+- the interface documents in `docs/clean-room/` of
+  [doha-mainline](https://github.com/christiaan/doha-mainline) (the
+  documenting side of the clean room), and
 - public specifications and open-source code under compatible licenses:
   AOSP HAL definitions, Linux and kernel UAPI headers, published QMI
   definitions (libqmi's `data/qmi-service-*.json`, used for message and
@@ -45,7 +46,10 @@ has studied the blobs for a component doesn't write that component's
 code here. If the documents don't answer a question, ask for it to be
 documented; don't look it up in the binary.
 
-The plan, roles and test rules are in `doha_android/docs/clean-room/PLAN.md`.
+The plan, roles and test rules are in `doha-mainline/docs/clean-room/PLAN.md`.
+
+References like `doha_android#222` name issues in the private development
+tracker; the documents in doha-mainline carry what those issues found.
 
 ## Layout
 
