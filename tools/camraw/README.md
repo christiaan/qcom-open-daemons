@@ -8,8 +8,8 @@ CSID 2 → ISPIF → VFE0 RDI0 and receives one 2880x2160 RAW10 frame in an
 ion buffer it allocated itself. No HAL, no Qualcomm camera library, no
 VFE register writes. It's a test tool, not a daemon.
 
-Written only from `doha-mainline/docs/clean-room/camera-raw.md` (the
-layer-2 description; section numbers in the code refer to it), the doha
+Written only from the clean-room document `camera-raw.md` (the layer-2
+description, private: it isn't in doha-mainline; section numbers in the code refer to it), the doha
 kernel's UAPI headers and its GPL camera_v2 driver source.
 
 ## Register lists: private
