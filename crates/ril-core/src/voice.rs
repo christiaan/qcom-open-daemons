@@ -229,6 +229,7 @@ mod tests {
                     number: Sensitive::new(n.to_string()),
                 })
                 .collect(),
+            party_error: None,
         }
     }
 

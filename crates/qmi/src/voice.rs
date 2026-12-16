@@ -179,6 +179,9 @@ pub struct RemoteParty {
 pub struct AllCallInfo {
     pub calls: Vec<Call>,
     pub remote_parties: Vec<RemoteParty>,
+    /// Why the remote party TLV was dropped, if it didn't decode: the
+    /// calls stand without it (`remote_parties` is then empty).
+    pub party_error: Option<DecodeError>,
 }
 
 impl AllCallInfo {
@@ -211,26 +214,31 @@ impl AllCallInfo {
                     .collect::<Result<Vec<_>, DecodeError>>()
             })?
             .unwrap_or_default();
-        let remote_parties = m
-            .decode_tlv(parties_tlv, |r: &mut Reader<'_>| {
-                let n: u8 = r.read()?;
-                (0..n)
-                    .map(|_| {
-                        Ok(RemoteParty {
-                            id: r.read()?,
-                            presentation: r.read()?,
-                            number: Sensitive::new(
-                                String::from_utf8_lossy(r.prefixed_bytes(LenPrefix::U8)?)
-                                    .into_owned(),
-                            ),
-                        })
+        // Optional, and of a layout that isn't confirmed on every modem: a
+        // TLV that doesn't decode costs the numbers, not the calls. None of
+        // it is kept, since a misread entry could name the wrong caller.
+        let parties = m.decode_tlv(parties_tlv, |r: &mut Reader<'_>| {
+            let n: u8 = r.read()?;
+            (0..n)
+                .map(|_| {
+                    Ok(RemoteParty {
+                        id: r.read()?,
+                        presentation: r.read()?,
+                        number: Sensitive::new(
+                            String::from_utf8_lossy(r.prefixed_bytes(LenPrefix::U8)?).into_owned(),
+                        ),
                     })
-                    .collect::<Result<Vec<_>, DecodeError>>()
-            })?
-            .unwrap_or_default();
+                })
+                .collect::<Result<Vec<_>, DecodeError>>()
+        });
+        let (remote_parties, party_error) = match parties {
+            Ok(p) => (p.unwrap_or_default(), None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         Ok(AllCallInfo {
             calls,
             remote_parties,
+            party_error,
         })
     }
 
@@ -399,6 +407,23 @@ mod tests {
             &[0x01, 4, 0, 1, 1, 2, 3],
         );
         assert!(AllCallInfo::parse_indication(&m).is_err());
+
+        // A remote party TLV that doesn't decode (number cut short, or
+        // bytes left over) doesn't lose the call.
+        for bad in [
+            &[0x10, 6, 0, 1, 1, 0, 9, b'0', b'6'][..],
+            &[0x10, 6, 0, 1, 1, 0, 1, b'0', b'6'],
+            &[0x10, 0, 0],
+        ] {
+            let mut t = vec![0x01, 8, 0, 1];
+            t.extend_from_slice(&c);
+            t.extend_from_slice(bad);
+            let m = parsed(MessageType::Indication, msg::ALL_CALL_STATUS, &t);
+            let i = AllCallInfo::parse_indication(&m).unwrap();
+            assert_eq!(i.calls, info.calls);
+            assert!(i.remote_parties.is_empty());
+            assert!(i.party_error.is_some());
+        }
     }
 
     #[test]
