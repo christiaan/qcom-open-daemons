@@ -121,10 +121,15 @@ Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
 3. `ip link add link rmnet_ipa0 name rmnet_dataN type rmnet mux_id N+1`
    with flags 0x0d (de-aggregation, MAPv4 checksum offload both ways)
    over rtnetlink (`src/rmnet.rs`; an old link of that name is
-   replaced), parent and link up.
+   replaced), parent and link up. The link gets the call's addresses (no
+   prefix route; IPv6 without duplicate address detection) and MTU: the
+   modem's, at most the parent's 1500 less 8 bytes of QMAP headers, so
+   1492. `IRadioData.setupDataCall` wants the interface configured by the
+   HAL; netd and Telephony don't add addresses.
 4. `SetupDataCallResult`: cid = mux id, ifname, `a.b.c.d/len` from the
    subnet mask, IPv6 `addr/prefix`, gateways, DNS, MTU per family (else
-   the profile's); netd and ConnectivityService do the rest.
+   the profile's; never more than the link's); netd and
+   ConnectivityService do the routes and DNS.
 
 A family the network refuses is left out (IPv4v6 then comes up
 single-stack); if none comes up the result carries the cause: WDS's
@@ -132,7 +137,8 @@ verbose 3GPP cause when Android knows it (it is the TS 24.008/24.301
 value `DataCallFailCause` uses), else the internal verbose reason or the
 generic reason matched by name (ril-core `data`). `deactivateDataCall`
 sends Stop Network on each client, closes them and deletes the link. A
-Packet Service Status `DISCONNECTED` drops that family; a call with
+Packet Service Status `DISCONNECTED` drops that family and takes its
+address off the link; a call with
 none left is removed, its link deleted, and Android gets
 `dataCallListChanged` with the remaining calls (the legacy indication:
 a call missing from the list is a PDN the network ended). A modem

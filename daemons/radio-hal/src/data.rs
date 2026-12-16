@@ -11,8 +11,8 @@
 //! APN Android hands over, Get Current Settings for the addresses; Stop
 //! Network and closing the client to end it. Android's side is AOSP's
 //! `DataNetwork`/`CellularDataService`: `setupDataCall` gets back
-//! `SetupDataCallResult` (ifname, addresses, gateways, DNS, MTU) and netd
-//! configures the interface; `dataCallListChanged` reports calls the
+//! `SetupDataCallResult` (ifname, addresses, gateways, DNS, MTU). The HAL
+//! puts the addresses and MTU on the link, netd the routes ([`crate::rmnet`]); `dataCallListChanged` reports calls the
 //! network ended.
 //!
 //! **Safety gate**: [`GATE_PROP`] must be `1` for `setupDataCall` to do
@@ -29,10 +29,11 @@
 //! Privacy: APN user names and passwords are never logged (ril-core keeps
 //! them [`qmi::Sensitive`]); IP addresses go to the debug log only.
 
-use crate::rmnet::Links;
+use crate::rmnet::{LinkSpec, Links};
 use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
 use qmi::{dpm, wda, Transport};
 use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -204,10 +205,18 @@ pub struct Leg<T: Transport> {
     pub settings: CurrentSettings,
 }
 
+impl<T: Transport> Leg<T> {
+    fn address(&self) -> Option<(IpAddr, u8)> {
+        data::leg_address(self.family, &self.settings)
+    }
+}
+
 /// An active call.
 pub struct Call<T: Transport> {
     pub mux: u8,
     pub ifname: String,
+    /// The link's MTU.
+    pub mtu: u32,
     pub profile: DataProfile,
     pub legs: Vec<Leg<T>>,
     pub result: DataCallResult,
@@ -221,7 +230,32 @@ impl<T: Transport> Call<T> {
     pub fn update_result(&mut self) {
         let legs: Vec<(u8, &CurrentSettings)> =
             self.legs.iter().map(|l| (l.family, &l.settings)).collect();
-        self.result = data::call_result(self.cid(), &self.ifname, &legs, &self.profile);
+        let mut r = data::call_result(self.cid(), &self.ifname, &legs, &self.profile);
+        // Android puts these on the routes, where they win over the
+        // link's: no more than the link takes.
+        let link = i32::try_from(self.mtu).unwrap_or(i32::MAX);
+        for m in [&mut r.mtu_v4, &mut r.mtu_v6] {
+            if *m <= 0 || *m > link {
+                *m = link;
+            }
+        }
+        self.result = r;
+    }
+
+    /// The addresses on the link.
+    pub fn addresses(&self) -> Vec<(IpAddr, u8)> {
+        self.legs.iter().filter_map(Leg::address).collect()
+    }
+
+    /// Takes those of `before` off the link that the call no longer has.
+    pub fn remove_lost_addresses(&self, platform: &Platform<T>, before: &[(IpAddr, u8)]) {
+        let now = self.addresses();
+        for &(a, len) in before.iter().filter(|a| !now.contains(a)) {
+            let r = lock(platform).links().remove_address(&self.ifname, a, len);
+            if let Err(e) = r {
+                warn!("removing an address from {}: {e}", self.ifname);
+            }
+        }
     }
 }
 
@@ -274,8 +308,8 @@ pub struct SetupOutcome<T: Transport> {
     pub(crate) format_done: bool,
     pub(crate) profile: DataProfile,
     pub(crate) platform: Platform<T>,
-    /// The connected legs, or the `DataCallFailCause`.
-    pub(crate) legs: Result<Vec<Leg<T>>, i32>,
+    /// The connected legs and the link's MTU, or the `DataCallFailCause`.
+    pub(crate) legs: Result<(Vec<Leg<T>>, u32), i32>,
 }
 
 impl<T: Transport> DataSetup<T> {
@@ -346,20 +380,35 @@ impl<T: Transport> DataSetup<T> {
             return out;
         }
         let name = ifname(self.mux);
-        if let Err(e) = lock(&self.platform)
-            .links()
-            .create(&name, &self.config.dev, self.mux)
-        {
-            warn!(
-                "creating {name} on {} (mux {}): {e}",
-                self.config.dev, self.mux
-            );
-            for mut l in legs {
-                let _ = l.wds.stop_network(l.handle, TIMEOUT);
+        let modem_mtu = |l: &Leg<T>| l.settings.mtu.filter(|&m| m > 0);
+        let spec = LinkSpec {
+            name: name.clone(),
+            parent: self.config.dev.clone(),
+            mux_id: self.mux,
+            // The families' largest; each route has its own (the result).
+            mtu: legs
+                .iter()
+                .map(modem_mtu)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|m| m.into_iter().max()),
+            addresses: legs.iter().filter_map(Leg::address).collect(),
+        };
+        let created = lock(&self.platform).links().create(&spec);
+        let mtu = match created {
+            Ok(mtu) => mtu,
+            Err(e) => {
+                warn!(
+                    "creating {name} on {} (mux {}): {e}",
+                    self.config.dev, self.mux
+                );
+                for mut l in legs {
+                    let _ = l.wds.stop_network(l.handle, TIMEOUT);
+                }
+                return out;
             }
-            return out;
-        }
-        out.legs = Ok(legs);
+        };
+        info!("{name}: {} address(es), MTU {mtu}", spec.addresses.len());
+        out.legs = Ok((legs, mtu));
         out
     }
 

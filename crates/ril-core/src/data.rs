@@ -16,7 +16,7 @@
 
 use qmi::wds::{self, ip_family, CurrentSettings};
 use qmi::Sensitive;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// `PdpProtocolType`.
 pub mod protocol {
@@ -297,6 +297,17 @@ fn mask_len(m: Ipv4Addr) -> u32 {
     u32::from(m).leading_ones()
 }
 
+/// The address the network gave a connected family, with its prefix
+/// length. IPv4 without a mask is a /32 point-to-point address.
+pub fn leg_address(family: u8, s: &CurrentSettings) -> Option<(IpAddr, u8)> {
+    if family == ip_family::IPV6 {
+        s.ipv6_address.map(|a| (a.addr.into(), a.prefix_len))
+    } else {
+        let len = s.ipv4_subnet_mask.map_or(32, mask_len) as u8;
+        s.ipv4_address.map(|a| (a.into(), len))
+    }
+}
+
 /// The result of an active call on `ifname` from each connected family's
 /// Get Current Settings. Without an MTU from the modem the profile's
 /// applies (0: Android's default).
@@ -319,11 +330,11 @@ pub fn call_result(
     let (mut v4, mut v6) = (false, false);
     for &(family, s) in legs {
         let mtu = s.mtu.and_then(|m| i32::try_from(m).ok()).filter(|&m| m > 0);
+        let addr = leg_address(family, s);
+        r.addresses
+            .extend(addr.map(|(a, len)| format!("{a}/{len}")));
         if family == ip_family::IPV6 {
-            if let Some(a) = s.ipv6_address {
-                v6 = true;
-                r.addresses.push(format!("{}/{}", a.addr, a.prefix_len));
-            }
+            v6 |= addr.is_some();
             if let Some(g) = s.ipv6_gateway {
                 r.gateways.push(g.addr.to_string());
             }
@@ -332,12 +343,7 @@ pub fn call_result(
                 r.mtu_v6 = m;
             }
         } else {
-            if let Some(a) = s.ipv4_address {
-                v4 = true;
-                // No mask: a /32 point-to-point address.
-                let len = s.ipv4_subnet_mask.map_or(32, mask_len);
-                r.addresses.push(format!("{a}/{len}"));
-            }
+            v4 |= addr.is_some();
             if let Some(g) = s.ipv4_gateway {
                 r.gateways.push(g.to_string());
             }

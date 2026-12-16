@@ -17,21 +17,57 @@
 //! the parent's, not the link's: creating a link without them would turn
 //! the offload off for every other link.
 //!
+//! The link also gets the call's addresses and MTU: Android's contract
+//! (`IRadioData.setupDataCall`) is that the radio HAL hands over an
+//! interface "configured with one or more addresses", and that it leaves
+//! the routes alone; netd adds those. Addresses are therefore added with
+//! `IFA_F_NOPREFIXROUTE`. Deleting the link removes its addresses.
+//!
 //! Needs `CAP_NET_ADMIN` and, under SELinux, `netlink_route_socket`
 //! `create bind read write nlmsg_read nlmsg_write`.
 
 use std::io;
+use std::net::IpAddr;
 
 /// Creates and deletes rmnet links. The netlink implementation is
 /// [`Rtnl`]; tests use a recorder.
 pub trait Links: Send {
-    /// Creates `name` on `parent` with `mux_id` and brings it (and the
-    /// parent) up. A link of that name left by an earlier run is replaced.
-    fn create(&mut self, name: &str, parent: &str, mux_id: u8) -> io::Result<()>;
+    /// Creates the link, brings it (and the parent) up and gives it the
+    /// MTU and addresses; returns the MTU it has. A link of that name left
+    /// by an earlier run is replaced. No link is left after an error.
+    fn create(&mut self, l: &LinkSpec) -> io::Result<u32>;
+    /// Removes one address; one that isn't there is not an error.
+    fn remove_address(&mut self, name: &str, addr: IpAddr, prefix_len: u8) -> io::Result<()>;
     /// Deletes `name`; a link that isn't there is not an error.
     fn delete(&mut self, name: &str) -> io::Result<()>;
 }
 
+/// A link to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpec {
+    pub name: String,
+    pub parent: String,
+    pub mux_id: u8,
+    /// The MTU the network gave; `None`: as large as the parent allows.
+    pub mtu: Option<u32>,
+    /// With prefix lengths.
+    pub addresses: Vec<(IpAddr, u8)>,
+}
+
+/// What rmnet puts in front of each packet with [`RMNET_FLAGS`]: the QMAP
+/// header and the MAPv4 uplink checksum header, 4 bytes each.
+pub const MAP_OVERHEAD: u32 = 8;
+
+/// The MTU for a link whose parent has `parent_mtu`: `wanted`, at most
+/// what leaves room for [`MAP_OVERHEAD`] (rmnet refuses more). The IPA
+/// netdev can't go above 1500 (`IPA_MTU`), so this is 1492 there.
+pub fn link_mtu(wanted: Option<u32>, parent_mtu: u32) -> u32 {
+    let max = parent_mtu.saturating_sub(MAP_OVERHEAD);
+    wanted.map_or(max, |w| w.min(max))
+}
+
+pub const RTM_NEWADDR: u16 = 20;
+pub const RTM_DELADDR: u16 = 21;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
@@ -41,6 +77,7 @@ const NLM_F_ACK: u16 = 0x04;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
 const IFLA_LINK: u16 = 5;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
@@ -68,6 +105,12 @@ const RMNET_FLAGS_EGRESS_MAP_CKSUMV4: u32 = 1 << 3;
 pub const RMNET_FLAGS: u32 = RMNET_FLAGS_INGRESS_DEAGGREGATION
     | RMNET_FLAGS_INGRESS_MAP_CKSUMV4
     | RMNET_FLAGS_EGRESS_MAP_CKSUMV4;
+// linux/if_addr.h
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFA_FLAGS: u16 = 8;
+const IFA_F_NODAD: u32 = 0x02;
+const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 const NLMSG_HDRLEN: usize = 16;
 const IFINFOMSG_LEN: usize = 16;
 
@@ -75,18 +118,24 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// A netlink message under construction: header, `ifinfomsg`, attributes.
+/// A netlink message under construction: header, `ifinfomsg` or
+/// `ifaddrmsg`, attributes.
 struct Msg(Vec<u8>);
 
 impl Msg {
-    /// Header and `ifinfomsg` (AF_UNSPEC, `index`, `flags`/`change`).
-    fn new(ty: u16, flags: u16, seq: u32, index: i32, ifi_flags: u32) -> Self {
+    fn header(ty: u16, flags: u16, seq: u32) -> Self {
         let mut b = Vec::with_capacity(128);
         b.extend_from_slice(&0u32.to_ne_bytes()); // length, set by finish
         b.extend_from_slice(&ty.to_ne_bytes());
         b.extend_from_slice(&(flags | NLM_F_REQUEST).to_ne_bytes());
         b.extend_from_slice(&seq.to_ne_bytes());
         b.extend_from_slice(&0u32.to_ne_bytes()); // pid: the kernel
+        Msg(b)
+    }
+
+    /// Header and `ifinfomsg` (AF_UNSPEC, `index`, `flags`/`change`).
+    fn new(ty: u16, flags: u16, seq: u32, index: i32, ifi_flags: u32) -> Self {
+        let Msg(mut b) = Self::header(ty, flags, seq);
         b.extend_from_slice(&[0, 0, 0, 0]); // family AF_UNSPEC, pad, type
         b.extend_from_slice(&index.to_ne_bytes());
         b.extend_from_slice(&ifi_flags.to_ne_bytes());
@@ -160,6 +209,44 @@ pub fn up_msg(seq: u32, name: &str) -> Vec<u8> {
     m.finish()
 }
 
+/// `RTM_NEWLINK` without create flags: sets the MTU of `name`. Apart from
+/// creation, because rmnet ignores `IFLA_MTU` there.
+pub fn mtu_msg(seq: u32, name: &str, mtu: u32) -> Vec<u8> {
+    let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK, seq, 0, 0);
+    m.attr_str(IFLA_IFNAME, name)
+        .attr(IFLA_MTU, &mtu.to_ne_bytes());
+    m.finish()
+}
+
+/// Header, `ifaddrmsg` (global scope, interface `index`) and the address.
+fn addr_msg(ty: u16, flags: u16, seq: u32, index: u32, addr: IpAddr, prefix_len: u8) -> Msg {
+    let (family, bytes) = match addr {
+        IpAddr::V4(a) => (2u8, a.octets().to_vec()), // AF_INET
+        IpAddr::V6(a) => (10, a.octets().to_vec()),  // AF_INET6
+    };
+    let mut m = Msg::header(ty, flags, seq);
+    m.0.extend_from_slice(&[family, prefix_len, 0, 0]); // flags, scope
+    m.0.extend_from_slice(&index.to_ne_bytes());
+    m.attr(IFA_LOCAL, &bytes).attr(IFA_ADDRESS, &bytes);
+    m
+}
+
+/// `RTM_NEWADDR`: `addr` on interface `index`, without a prefix route and,
+/// for IPv6, without duplicate address detection (the network assigned it,
+/// on a point-to-point link).
+pub fn add_addr_msg(seq: u32, index: u32, addr: IpAddr, prefix_len: u8) -> Vec<u8> {
+    let flags = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    let mut m = addr_msg(RTM_NEWADDR, flags, seq, index, addr, prefix_len);
+    let nodad = if addr.is_ipv6() { IFA_F_NODAD } else { 0 };
+    m.attr(IFA_FLAGS, &(IFA_F_NOPREFIXROUTE | nodad).to_ne_bytes());
+    m.finish()
+}
+
+/// `RTM_DELADDR`.
+pub fn del_addr_msg(seq: u32, index: u32, addr: IpAddr, prefix_len: u8) -> Vec<u8> {
+    addr_msg(RTM_DELADDR, NLM_F_ACK, seq, index, addr, prefix_len).finish()
+}
+
 /// `RTM_DELLINK` for `name`.
 pub fn delete_msg(seq: u32, name: &str) -> Vec<u8> {
     let mut m = Msg::new(RTM_DELLINK, NLM_F_ACK, seq, 0, 0);
@@ -167,7 +254,7 @@ pub fn delete_msg(seq: u32, name: &str) -> Vec<u8> {
     m.finish()
 }
 
-/// `RTM_GETLINK` for `name` (the answer carries its ifindex).
+/// `RTM_GETLINK` for `name` (the answer carries its ifindex and MTU).
 pub fn get_msg(seq: u32, name: &str) -> Vec<u8> {
     let mut m = Msg::new(RTM_GETLINK, 0, seq, 0, 0);
     m.attr_str(IFLA_IFNAME, name);
@@ -181,8 +268,23 @@ pub enum Reply {
     Ack,
     /// `NLMSG_ERROR` with this errno.
     Errno(i32),
-    /// `RTM_NEWLINK` (a `RTM_GETLINK` answer) with this ifindex.
-    Link(u32),
+    /// `RTM_NEWLINK` (a `RTM_GETLINK` answer).
+    Link { index: u32, mtu: Option<u32> },
+}
+
+/// The u32 attribute `ty` in a list of attributes.
+fn u32_attr(mut b: &[u8], ty: u16) -> Option<u32> {
+    while b.len() >= 4 {
+        let len = usize::from(u16::from_ne_bytes([b[0], b[1]]));
+        if len < 4 || len > b.len() {
+            return None;
+        }
+        if u16::from_ne_bytes([b[2], b[3]]) == ty {
+            return Some(u32::from_ne_bytes(b[4..len].try_into().ok()?));
+        }
+        b = b.get(align4(len)..)?;
+    }
+    None
 }
 
 /// Finds the answer to `seq` in a datagram; `None` if it holds none.
@@ -203,7 +305,10 @@ pub fn parse_reply(buf: &[u8], seq: u32) -> Option<Reply> {
                 return Some(if e == 0 { Reply::Ack } else { Reply::Errno(-e) });
             }
             if ty == RTM_NEWLINK && len >= NLMSG_HDRLEN + IFINFOMSG_LEN {
-                return Some(Reply::Link(u32_at(body + 4)));
+                return Some(Reply::Link {
+                    index: u32_at(body + 4),
+                    mtu: u32_attr(&buf[body + IFINFOMSG_LEN..at + len], IFLA_MTU),
+                });
             }
         }
         at += align4(len);
@@ -306,28 +411,60 @@ mod sys {
             }
         }
 
-        fn ifindex(&mut self, name: &str) -> io::Result<u32> {
+        /// The ifindex and MTU of `name`.
+        fn link(&mut self, name: &str) -> io::Result<(u32, u32)> {
             match self.request(|s| get_msg(s, name))? {
-                Reply::Link(i) => Ok(i),
+                Reply::Link {
+                    index,
+                    mtu: Some(mtu),
+                } => Ok((index, mtu)),
                 Reply::Errno(e) => Err(io::Error::from_raw_os_error(e)),
-                Reply::Ack => Err(io::Error::other("RTM_GETLINK: no link in the answer")),
+                _ => Err(io::Error::other("RTM_GETLINK: no link in the answer")),
             }
         }
     }
 
+    impl Rtnl {
+        /// MTU, up, then the addresses: the kernel drops IPv6 addresses of
+        /// a link that goes down.
+        fn configure(&mut self, name: &str, mtu: u32, addrs: &[(IpAddr, u8)]) -> io::Result<()> {
+            let (index, _) = self.link(name)?;
+            self.ack(|s| mtu_msg(s, name, mtu))?;
+            self.ack(|s| up_msg(s, name))?;
+            for &(a, len) in addrs {
+                self.ack(|s| add_addr_msg(s, index, a, len))?;
+            }
+            Ok(())
+        }
+    }
+
     impl Links for Rtnl {
-        fn create(&mut self, name: &str, parent: &str, mux_id: u8) -> io::Result<()> {
-            let p = self.ifindex(parent)?;
-            self.ack(|s| up_msg(s, parent))?;
-            match self.ack(|s| create_msg(s, name, p, mux_id)) {
+        fn create(&mut self, l: &LinkSpec) -> io::Result<u32> {
+            let name = l.name.as_str();
+            let (p, parent_mtu) = self.link(&l.parent)?;
+            self.ack(|s| up_msg(s, &l.parent))?;
+            match self.ack(|s| create_msg(s, name, p, l.mux_id)) {
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
                     // Left by an earlier run, maybe with another mux id.
                     self.delete(name)?;
-                    self.ack(|s| create_msg(s, name, p, mux_id))?;
+                    self.ack(|s| create_msg(s, name, p, l.mux_id))?;
                 }
                 r => r?,
             }
-            self.ack(|s| up_msg(s, name))
+            let mtu = link_mtu(l.mtu, parent_mtu);
+            if let Err(e) = self.configure(name, mtu, &l.addresses) {
+                let _ = self.delete(name);
+                return Err(e);
+            }
+            Ok(mtu)
+        }
+
+        fn remove_address(&mut self, name: &str, addr: IpAddr, prefix_len: u8) -> io::Result<()> {
+            let (index, _) = self.link(name)?;
+            match self.ack(|s| del_addr_msg(s, index, addr, prefix_len)) {
+                Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => Ok(()),
+                r => r,
+            }
         }
 
         fn delete(&mut self, name: &str) -> io::Result<()> {
@@ -410,6 +547,96 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([g[6], g[7]]), 0x01);
     }
 
+    #[test]
+    fn mtu_message_and_limit() {
+        let m = mtu_msg(6, "rmnet_data0", 1492);
+        let want = [
+            &ne32(56)[..],
+            &ne16(RTM_NEWLINK),
+            &ne16(0x05), // REQUEST|ACK
+            &ne32(6),
+            &[0; 20], // pid, ifinfomsg: nothing but the name and MTU
+            &ne16(16),
+            &ne16(3), // IFLA_IFNAME
+            b"rmnet_data0\0",
+            &ne16(8),
+            &ne16(4), // IFLA_MTU
+            &ne32(1492),
+        ]
+        .concat();
+        assert_eq!(m, want);
+        assert_eq!(link_mtu(Some(1500), 1500), 1492);
+        assert_eq!(link_mtu(Some(1430), 1500), 1430);
+        assert_eq!(link_mtu(None, 1500), 1492);
+    }
+
+    #[test]
+    fn address_messages() {
+        let m = add_addr_msg(8, 12, "192.0.2.10".parse().unwrap(), 29);
+        let want = [
+            &ne32(48)[..],
+            &ne16(20),    // RTM_NEWADDR
+            &ne16(0x605), // REQUEST|ACK|EXCL|CREATE
+            &ne32(8),
+            &ne32(0),
+            &[2, 29, 0, 0], // AF_INET, /29, global scope
+            &ne32(12),
+            &ne16(8),
+            &ne16(2), // IFA_LOCAL
+            &[192, 0, 2, 10],
+            &ne16(8),
+            &ne16(1), // IFA_ADDRESS
+            &[192, 0, 2, 10],
+            &ne16(8),
+            &ne16(8), // IFA_FLAGS: NOPREFIXROUTE
+            &ne32(0x200),
+        ]
+        .concat();
+        assert_eq!(m, want);
+
+        let a6: std::net::Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let m = add_addr_msg(9, 12, a6.into(), 64);
+        let want = [
+            &ne32(72)[..],
+            &ne16(20),
+            &ne16(0x605),
+            &ne32(9),
+            &ne32(0),
+            &[10, 64, 0, 0], // AF_INET6, /64
+            &ne32(12),
+            &ne16(20),
+            &ne16(2),
+            &a6.octets(),
+            &ne16(20),
+            &ne16(1),
+            &a6.octets(),
+            &ne16(8),
+            &ne16(8), // IFA_FLAGS: NOPREFIXROUTE|NODAD
+            &ne32(0x202),
+        ]
+        .concat();
+        assert_eq!(m, want);
+
+        let m = del_addr_msg(10, 12, "192.0.2.10".parse().unwrap(), 29);
+        let want = [
+            &ne32(40)[..],
+            &ne16(21), // RTM_DELADDR
+            &ne16(0x05),
+            &ne32(10),
+            &ne32(0),
+            &[2, 29, 0, 0],
+            &ne32(12),
+            &ne16(8),
+            &ne16(2),
+            &[192, 0, 2, 10],
+            &ne16(8),
+            &ne16(1),
+            &[192, 0, 2, 10],
+        ]
+        .concat();
+        assert_eq!(m, want);
+    }
+
     fn reply(ty: u16, seq: u32, body: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&ne32((16 + body.len()) as u32));
@@ -433,7 +660,83 @@ mod tests {
         ifi.extend_from_slice(&[0; 8]);
         // An unrelated message first, then the link.
         let both = [ack.clone(), reply(RTM_NEWLINK, 7, &ifi)].concat();
-        assert_eq!(parse_reply(&both, 7), Some(Reply::Link(42)));
+        assert_eq!(
+            parse_reply(&both, 7),
+            Some(Reply::Link {
+                index: 42,
+                mtu: None
+            })
+        );
+        // Attributes: IFLA_IFNAME "ab" (padded), IFLA_MTU 1500.
+        ifi.extend_from_slice(&[ne16(7), ne16(3)].concat());
+        ifi.extend_from_slice(b"ab\0\0");
+        ifi.extend_from_slice(&[ne16(8), ne16(4)].concat());
+        ifi.extend_from_slice(&ne32(1500));
+        let link = reply(RTM_NEWLINK, 8, &ifi);
+        assert_eq!(
+            parse_reply(&link, 8),
+            Some(Reply::Link {
+                index: 42,
+                mtu: Some(1500)
+            })
+        );
         assert_eq!(parse_reply(&[1, 2, 3], 7), None);
+    }
+
+    /// [`Rtnl`] against the kernel's own rmnet driver, in a network
+    /// namespace with a dummy parent:
+    /// `unshare -rn cargo test -p radio-hal-open kernel_rmnet -- --ignored`
+    /// (needs the `rmnet` and `dummy` modules and iproute2).
+    #[test]
+    #[ignore = "needs a network namespace of its own, see above"]
+    fn kernel_rmnet() {
+        let ip = |args: &str| {
+            let o = std::process::Command::new("ip")
+                .args(args.split(' '))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        ip("link add ipa_test type dummy");
+        ip("link set ipa_test mtu 1500");
+        let spec = LinkSpec {
+            name: "rmnet_data0".into(),
+            parent: "ipa_test".into(),
+            mux_id: 1,
+            mtu: Some(1500),
+            addresses: vec![
+                ("192.0.2.10".parse().unwrap(), 29),
+                ("2001:db8::10".parse().unwrap(), 64),
+            ],
+        };
+        let mut l = Rtnl::default();
+        // Twice: the second replaces the first.
+        assert_eq!(l.create(&spec).unwrap(), 1492);
+        assert_eq!(l.create(&spec).unwrap(), 1492);
+        let link = ip("-d link show rmnet_data0");
+        for want in [
+            "mtu 1492",
+            "UP",
+            "mux_id 1 ",
+            "INGRESS_DEAGGREGATION",
+            "INGRESS_MAP_CKSUMV4",
+            "EGRESS_MAP_CKSUMV4",
+        ] {
+            assert!(link.contains(want), "{want} not in {link}");
+        }
+        let addr = ip("addr show rmnet_data0");
+        assert!(addr.contains("inet 192.0.2.10/29 scope global noprefixroute"));
+        assert!(addr.contains("inet6 2001:db8::10/64 scope global nodad noprefixroute"));
+        assert!(!ip("route show table all").contains("192.0.2.8/29"));
+        for _ in 0..2 {
+            l.remove_address("rmnet_data0", spec.addresses[1].0, 64)
+                .unwrap();
+        }
+        assert!(!ip("addr show rmnet_data0").contains("2001:db8"));
+        for _ in 0..2 {
+            l.delete("rmnet_data0").unwrap();
+        }
+        assert!(!ip("link").contains("rmnet_data0"));
+        assert!(!ip("addr").contains("192.0.2.10"));
     }
 }

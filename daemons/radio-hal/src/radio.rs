@@ -2207,13 +2207,14 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             self.data.port_open |= out.port_done;
             self.data.format_set |= out.format_done;
         }
-        let legs = match out.legs {
+        let (legs, mtu) = match out.legs {
             Ok(l) => l,
             Err(c) => return (error::NONE, DataCallResult::failure(c)),
         };
         let mut call = Call {
             mux: out.mux,
             ifname: dat::ifname(out.mux),
+            mtu,
             profile: out.profile,
             legs,
             result: DataCallResult::default(),
@@ -2248,6 +2249,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
         // A disconnect that came during the setup: no call to hand out if
         // it took every family, else what is left of it.
+        let before = call.addresses();
         if let Some(c) = drop_lost_legs(&mut call) {
             if call.legs.is_empty() {
                 Teardown {
@@ -2258,6 +2260,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 .run();
                 return (error::NONE, DataCallResult::failure(c));
             }
+            call.remove_lost_addresses(&out.platform, &before);
         }
         call.update_result();
         let r = call.result.clone();
@@ -2389,6 +2392,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let mut i = 0;
         while i < self.data.calls.len() {
             let call = &mut self.data.calls[i];
+            let before = call.addresses();
             if drop_lost_legs(call).is_none() {
                 i += 1;
                 continue;
@@ -2405,6 +2409,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     .run();
                 }
             } else {
+                if let Some(p) = &self.data.platform {
+                    call.remove_lost_addresses(p, &before);
+                }
                 call.update_result();
                 i += 1;
             }
@@ -4080,6 +4087,20 @@ mod data_tests {
         v
     }
 
+    const V4: &str = "192.0.2.10/30";
+    const V6: &str = "2001:db8::10/64";
+
+    /// The link of `mux` as [`settings`] has it, with these addresses.
+    fn created(parent: &str, mux: u8, addresses: &[&str]) -> LinkOp {
+        LinkOp::Create {
+            name: crate::data::ifname(mux),
+            parent: parent.into(),
+            mux,
+            mtu: Some(1500),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
     fn profile(proto: i32) -> DataProfile {
         DataProfile {
             profile_id: 0,
@@ -4305,7 +4326,8 @@ mod data_tests {
         assert_eq!(res.addresses, vec!["192.0.2.10/30", "2001:db8::10/64"]);
         assert_eq!(res.gateways, vec!["192.0.2.9"]);
         assert_eq!(res.dnses, vec!["192.0.2.53"]);
-        assert_eq!((res.mtu_v4, res.mtu_v6), (1500, 1500));
+        // The modem says 1500, the link takes 1492.
+        assert_eq!((res.mtu_v4, res.mtu_v6), (1492, 1492));
 
         // DPM Open Port once, before WDA: EMBEDDED, 1, RX 1, TX 9.
         let dpm = d.dpm_svc();
@@ -4362,10 +4384,8 @@ mod data_tests {
                 .unwrap()
             );
         }
-        assert_eq!(
-            d.link_ops(),
-            vec![LinkOp::Create("rmnet_data0".into(), "rmnet_ipa0".into(), 1)]
-        );
+        // The link carries both addresses and the modem's MTU.
+        assert_eq!(d.link_ops(), vec![created("rmnet_ipa0", 1, &[V4, V6])]);
         assert_eq!(r.data_call_list(), vec![res]);
 
         // A second call: next mux, no second data format.
@@ -4475,6 +4495,11 @@ mod data_tests {
         r.process_data();
         assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![1, 2])]);
         assert_eq!(r.data_call_list()[0].protocol, protocol::IP);
+        // Its address leaves the link.
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::RemoveAddress("rmnet_data0".into(), V6.into()))
+        );
         // Then the IPv4 leg: call 1 is gone, its link deleted.
         d.wds_svc(0)
             .indicate(wds::msg::PACKET_SERVICE_STATUS, &[0x01, 2, 0, 1, 0]);
@@ -4529,6 +4554,10 @@ mod data_tests {
         assert_eq!(res.protocol, protocol::IP);
         assert_eq!(res.addresses, vec!["192.0.2.10/30"]);
         assert_eq!(r.data_call_list(), vec![res]);
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::RemoveAddress("rmnet_data0".into(), V6.into()))
+        );
     }
 
     #[test]
@@ -4627,7 +4656,7 @@ mod data_tests {
         assert_eq!(
             d.link_ops(),
             vec![
-                LinkOp::Create("rmnet_data0".into(), "rmnet_ipa0".into(), 1),
+                created("rmnet_ipa0", 1, &[V4]),
                 LinkOp::Delete("rmnet_data0".into())
             ]
         );
@@ -4647,10 +4676,7 @@ mod data_tests {
             d.wds_svc(0).last(wds::msg::BIND_MUX_DATA_PORT).1,
             wds::bind_mux_data_port_request(ep, 1, wds::client_type::TETHERED)
         );
-        assert_eq!(
-            d.link_ops(),
-            vec![LinkOp::Create("rmnet_data0".into(), "rmnet_ipa1".into(), 1)]
-        );
+        assert_eq!(d.link_ops(), vec![created("rmnet_ipa1", 1, &[V4])]);
     }
 
     #[test]

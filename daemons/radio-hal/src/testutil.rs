@@ -6,7 +6,7 @@
 
 use crate::data::DataPlatform;
 use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
-use crate::rmnet::Links;
+use crate::rmnet::{link_mtu, LinkSpec, Links};
 use qmi::uim::{app_state, app_type, card_state, pin_state};
 use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
 use qrtr::{Addr, CtrlPacket, PORT_CTRL};
@@ -15,6 +15,7 @@ use ril_core::Config;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -396,7 +397,15 @@ type Replies = Vec<(u16, Vec<u8>)>;
 /// A link operation the mock [`Links`] saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkOp {
-    Create(String, String, u8),
+    Create {
+        name: String,
+        parent: String,
+        mux: u8,
+        mtu: Option<u32>,
+        addresses: Vec<String>,
+    },
+    /// Link, "address/prefix length".
+    RemoveAddress(String, String),
     Delete(String),
 }
 
@@ -492,14 +501,27 @@ struct MockLinks {
 }
 
 impl Links for MockLinks {
-    fn create(&mut self, name: &str, parent: &str, mux_id: u8) -> io::Result<()> {
+    /// The parent's MTU is 1500.
+    fn create(&mut self, l: &LinkSpec) -> io::Result<u32> {
         if *self.fail.lock().unwrap() {
             return Err(io::Error::from_raw_os_error(1));
         }
-        self.ops
-            .lock()
-            .unwrap()
-            .push(LinkOp::Create(name.into(), parent.into(), mux_id));
+        self.ops.lock().unwrap().push(LinkOp::Create {
+            name: l.name.clone(),
+            parent: l.parent.clone(),
+            mux: l.mux_id,
+            mtu: l.mtu,
+            addresses: l
+                .addresses
+                .iter()
+                .map(|(a, p)| format!("{a}/{p}"))
+                .collect(),
+        });
+        Ok(link_mtu(l.mtu, 1500))
+    }
+    fn remove_address(&mut self, name: &str, a: IpAddr, len: u8) -> io::Result<()> {
+        let op = LinkOp::RemoveAddress(name.into(), format!("{a}/{len}"));
+        self.ops.lock().unwrap().push(op);
         Ok(())
     }
     fn delete(&mut self, name: &str) -> io::Result<()> {
