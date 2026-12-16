@@ -167,26 +167,41 @@ pub fn network_name(n: &EncodedName) -> String {
 }
 
 /// The operator name of NAS Get Serving System's Current PLMN TLV (0x12),
-/// from its description string. That TLV is a bare string with no
-/// encoding field, and the modem fills it with whatever it has: UTF-8
-/// lossy-decoded here, so bytes that weren't text arrive as U+FFFD, and a
-/// fixed buffer may carry bytes after the first NUL (doha_android#222: the
-/// registered LTE name showed garbage). UCS-2LE in it (every second byte
-/// NUL) is decoded; otherwise the text stops at the first NUL. A name
-/// with a control character or U+FFFD left isn't a name: it is dropped
-/// whole, so the PLMN's name from the modem (Get PLMN Name), the SPN or
-/// the numeric PLMN stands in. See [`printable`].
-pub fn serving_name(description: &str) -> String {
-    let b = description.as_bytes();
-    let ucs2_le = b.len() >= 4
-        && b.len().is_multiple_of(2)
-        && b.chunks_exact(2).all(|p| p[1] == 0 && p[0] != 0);
-    let s = if ucs2_le {
-        ucs2(b, false)
-    } else {
-        description.split('\0').next().unwrap_or("").to_string()
-    };
-    printable(&s)
+/// from the raw description bytes. That TLV is a bare string with no
+/// encoding field, and the modem fills it with whatever it has. doha's
+/// modem sends packed GSM 7-bit (doha_android#222: "Mobile" is
+/// `cd b7 38 cd 2e 03`, shown as garbage). Decided per name, in order:
+/// 1. UCS-2LE if every second byte is NUL (4+ bytes);
+/// 2. else cut at the first NUL; if what is left is valid UTF-8 with no
+///    control character, it is plain text and stays as is;
+/// 3. else packed GSM 7-bit ([`gsm7_packed`], so no trailing '@' from the
+///    spare bits), accepted only if fully printable;
+/// 4. else no name: the PLMN's name from the modem, the SPN or the
+///    numeric PLMN stands in.
+///
+/// The choice between 2 and 3 is a heuristic: packed text always has a
+/// byte >= 0x80 or a control byte unless it is very short or lucky (e.g.
+/// "A" packs to 0x41), and such a name is read as plain text. A packed
+/// name of 7n characters in 7n octets is handled by gsm7_packed.
+pub fn serving_name(description: &[u8]) -> String {
+    let ucs2_le = description.len() >= 4
+        && description.len().is_multiple_of(2)
+        && description.chunks_exact(2).all(|p| p[1] == 0 && p[0] != 0);
+    if ucs2_le {
+        return printable(&ucs2(description, false));
+    }
+    let end = description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(description.len());
+    let b = &description[..end];
+    if let Ok(t) = std::str::from_utf8(b) {
+        let t = printable(t);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    printable(&gsm7_packed(b, 0))
 }
 
 /// `s` cleaned ([`clean`]), or empty if it holds a control character
@@ -287,16 +302,21 @@ mod tests {
 
     #[test]
     fn serving_names() {
-        assert_eq!(serving_name("KPN"), "KPN");
-        assert_eq!(serving_name("KPN\0\0"), "KPN");
+        let n = |b: &[u8]| serving_name(b);
+        assert_eq!(n(b"KPN"), "KPN");
+        assert_eq!(n(b"KPN\0\0"), "KPN");
+        assert_eq!(n(b"Ab"), "Ab");
         // Stale bytes after the terminator.
-        assert_eq!(serving_name("KPN\0\u{1}\u{7f}xx"), "KPN");
-        // Not text (invalid UTF-8 arrives as U+FFFD), or control characters.
-        assert_eq!(serving_name("\u{fffd}\u{fffd}KPN"), "");
-        assert_eq!(serving_name("\u{1}KPN"), "");
-        assert_eq!(serving_name("\0\0\0"), "");
-        // UCS-2LE in the string.
-        assert_eq!(serving_name("K\0P\0N\0"), "KPN");
-        assert_eq!(serving_name("Ab"), "Ab");
+        assert_eq!(n(b"KPN\0\x01\x7fxx"), "KPN");
+        // Nothing at all.
+        assert_eq!(n(b"\0\0\0"), "");
+        // UCS-2LE.
+        assert_eq!(n(b"K\0P\0N\0"), "KPN");
+        // Packed GSM 7-bit, the format doha's modem sends.
+        assert_eq!(n(&[0xcd, 0xb7, 0x38, 0xcd, 0x2e, 0x03]), "Mobile");
+        assert_eq!(n(&[0x4b, 0xa8, 0x13]), "KPN");
+        // 8 characters in 7 octets, and 7 in 7 (fill septet).
+        assert_eq!(n(&[0xc1, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x83]), "AAAAAAAA");
+        assert_eq!(n(&[0xc1, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x01]), "AAAAAAA");
     }
 }

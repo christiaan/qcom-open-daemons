@@ -502,9 +502,10 @@ impl Decode for Registration {
 pub struct Plmn {
     pub mcc: u16,
     pub mnc: u16,
-    /// Operator name as the network sends it; not always UTF-8, decoded
-    /// lossily.
-    pub description: String,
+    /// Operator name bytes as the modem sends them: plain text, UCS-2LE or
+    /// (doha's modem) packed GSM 7-bit, with no encoding field. Decode
+    /// with ril-core's `text::serving_name`.
+    pub description: Vec<u8>,
 }
 
 /// Detailed Service Status TLV.
@@ -567,8 +568,7 @@ impl ServingSystem {
                 Ok(Plmn {
                     mcc: r.read()?,
                     mnc: r.read()?,
-                    description: String::from_utf8_lossy(r.prefixed_bytes(LenPrefix::U8)?)
-                        .into_owned(),
+                    description: r.prefixed_bytes(LenPrefix::U8)?.to_vec(),
                 })
             })),
             detailed_status: opt(m.decode_tlv(ds, |r| {
@@ -964,7 +964,7 @@ mod tests {
             Some(Plmn {
                 mcc: 1,
                 mnc: 1,
-                description: "Test".into()
+                description: b"Test".to_vec()
             })
         );
         assert_eq!(

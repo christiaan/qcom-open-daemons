@@ -115,7 +115,7 @@ pub fn describe_serving(ss: &nas::ServingSystem) -> String {
             ", plmn {:03}/{:0digits$} \"{}\"",
             p.mcc,
             p.mnc,
-            printable(&p.description)
+            printable(&String::from_utf8_lossy(&p.description))
         );
     }
     if let Some(ro) = ss.roaming {
