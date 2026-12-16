@@ -57,7 +57,7 @@ tracker; the documents in doha-mainline carry what those issues found.
 ```
 crates/qrtr/      QRTR (AF_QIPCRTR) sockets and name-service messages
 crates/qmi/       QMI message encoding and decoding (TLVs, client, server)
-                  and typed clients for DMS, NAS, UIM, WMS, Voice, WDS, WDA and LOC
+                  and typed clients for DMS, NAS, UIM, WMS, Voice, WDS, WDA, DPM and LOC
                   (UIM: card status, file reads, PIN operations)
 crates/ril-core/  radio HAL state: QMI DMS, UIM and NAS mapped to Android's
                   IRadioModem/IRadioSim/IRadioNetwork types, SIM I/O and

@@ -8,7 +8,7 @@
 use crate::data::DataPlatform;
 use crate::radio::{Callbacks, Clients, Radio, Svc, TIMEOUT};
 use crate::rmnet::{Links, Rtnl};
-use qmi::{dms, nas, uim, voice, wda, wds, wms};
+use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms};
 use ril_core::data::{DataCallResult, DataProfile};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -288,7 +288,7 @@ fn connect() -> Clients<qrtr::Socket> {
     }
 }
 
-/// The service's [`DataPlatform`]: system properties, WDS and WDA clients
+/// The service's [`DataPlatform`]: system properties, WDS, WDA and DPM clients
 /// over QRTR, rmnet links over rtnetlink.
 #[derive(Default)]
 pub struct SysData {
@@ -306,6 +306,10 @@ impl DataPlatform<qrtr::Socket> for SysData {
 
     fn wda(&mut self) -> Result<wda::Wda<qrtr::Socket>, qmi::Error> {
         wda::Wda::connect(TIMEOUT)
+    }
+
+    fn dpm(&mut self) -> Result<dpm::Dpm<qrtr::Socket>, qmi::Error> {
+        dpm::Dpm::connect(TIMEOUT)
     }
 
     fn links(&mut self) -> &mut dyn Links {

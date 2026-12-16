@@ -5,7 +5,8 @@
 //! endpoint, and an `rmnet_dataN` link per call on the IPA modem netdev.
 //!
 //! The sequence follows ModemManager's `mm-bearer-qmi.c` and oFono's
-//! `qmimodem/gprs-context.c`: WDA Set Data Format once (raw IP, QMAP), then
+//! `qmimodem/gprs-context.c`: once per modem start DPM Open Port and WDA
+//! Set Data Format (raw IP, QMAP), then
 //! per family Bind Mux Data Port, Set IP Family, Start Network with the
 //! APN Android hands over, Get Current Settings for the addresses; Stop
 //! Network and closing the client to end it. Android's side is AOSP's
@@ -30,7 +31,7 @@
 
 use crate::rmnet::Links;
 use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
-use qmi::{wda, Transport};
+use qmi::{dpm, wda, Transport};
 use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -51,15 +52,24 @@ pub const EP_PROP: &str = "persist.vendor.radio.open.data_ep";
 /// The modem netdev the rmnet links go on.
 pub const DEV_PROP: &str = "persist.vendor.radio.open.data_dev";
 
-/// Default endpoint: EMBEDDED, interface 1. **Unverified on mainline**:
-/// it is what the stock data daemon used on doha's 4.14 kernel (the
-/// netmgrd layer-2 doc, doha_android#121); the mainline IPA driver's
-/// AP<->modem endpoints may need another interface number. Override with
-/// [`EP_PROP`].
+/// Default endpoint: EMBEDDED, interface 1, as the stock data daemon used
+/// on doha's 4.14 kernel (the netmgrd layer-2 doc, doha_android#121). The
+/// modem accepts it on mainline too (DPM, WDA and WDS, p1219c test,
+/// doha_android#229). Override with [`EP_PROP`].
 pub const DEFAULT_EP: Endpoint = Endpoint {
     ep_type: wds::endpoint_type::EMBEDDED,
     iface: 1,
 };
+/// The IPA pipes between AP and modem, for DPM Open Port. From the IPA v4.2
+/// data in the mainline driver, which SM6125 uses (`compatible =
+/// "qcom,sm6125-ipa", "qcom,sc7180-ipa"`, `drivers/net/ipa/data/
+/// ipa_data-v4.2.c`): the AP sends on endpoint 1 (`IPA_ENDPOINT_AP_MODEM_TX`)
+/// and receives on endpoint 9 (`IPA_ENDPOINT_AP_MODEM_RX`). DPM wants the
+/// modem's view, so its RX is the AP's TX, as ModemManager's
+/// `dpm_open_port` does. The stock daemon sends the same numbers. They are
+/// fixed by the SoC, not by the phone's hardware variant.
+pub const IPA_AP_TX_PIPE: u32 = 1;
+pub const IPA_AP_RX_PIPE: u32 = 9;
 pub const DEFAULT_DEV: &str = "rmnet_ipa0";
 
 /// Calls at once; mux ids 1..=MAX_CALLS, `rmnet_data{mux - 1}`.
@@ -72,12 +82,13 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(45);
 const TIMEOUT: Duration = crate::radio::TIMEOUT;
 
 /// What a data call needs from the system: properties, new QMI clients
-/// (WDS per call, WDA for the data format) and rmnet links. The service's
+/// (WDS per call, DPM and WDA for the data path) and rmnet links. The service's
 /// is [`crate::service::SysData`]; tests use a mock.
 pub trait DataPlatform<T: Transport>: Send {
     fn prop(&self, name: &str) -> Option<String>;
     fn wds(&mut self) -> Result<wds::Wds<T>, qmi::Error>;
     fn wda(&mut self) -> Result<wda::Wda<T>, qmi::Error>;
+    fn dpm(&mut self) -> Result<dpm::Dpm<T>, qmi::Error>;
     fn links(&mut self) -> &mut dyn Links;
 }
 
@@ -140,6 +151,14 @@ impl DataConfig {
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| DEFAULT_DEV.into());
         DataConfig { ep, dev }
+    }
+
+    fn hardware_port(&self) -> dpm::HardwarePort {
+        dpm::HardwarePort {
+            endpoint: self.ep,
+            rx_pipe: IPA_AP_TX_PIPE,
+            tx_pipe: IPA_AP_RX_PIPE,
+        }
     }
 
     fn data_format(&self) -> wda::DataFormat {
@@ -221,6 +240,7 @@ pub struct DataSetup<T: Transport> {
     pub(crate) mux: u8,
     pub(crate) plan: CallPlan,
     pub(crate) profile: DataProfile,
+    pub(crate) need_port: bool,
     pub(crate) need_format: bool,
     pub(crate) generation: u64,
     pub(crate) gate_epoch: u64,
@@ -231,6 +251,7 @@ pub struct SetupOutcome<T: Transport> {
     pub(crate) mux: u8,
     pub(crate) generation: u64,
     pub(crate) gate_epoch: u64,
+    pub(crate) port_done: bool,
     pub(crate) format_done: bool,
     pub(crate) profile: DataProfile,
     pub(crate) platform: Platform<T>,
@@ -245,11 +266,30 @@ impl<T: Transport> DataSetup<T> {
             mux: self.mux,
             generation: self.generation,
             gate_epoch: self.gate_epoch,
+            port_done: false,
             format_done: false,
             profile: self.profile.clone(),
             platform: self.platform.clone(),
             legs: Err(cause::ERROR_UNSPECIFIED),
         };
+        if self.need_port {
+            // Without it the modem refuses the data format (QMI error 70).
+            let d = lock(&self.platform).dpm();
+            let r = d.and_then(|mut d| d.open_port(&self.config.hardware_port(), TIMEOUT));
+            match r {
+                Ok(()) => {
+                    info!("DPM port open");
+                    out.port_done = true;
+                }
+                // The port may be open from before a restart of this
+                // service: the data format below tells.
+                Err(e @ qmi::Error::Qmi(_)) => warn!("DPM Open Port: {e}; going on"),
+                Err(e) => {
+                    warn!("DPM Open Port: {e}");
+                    return out;
+                }
+            }
+        }
         if self.need_format {
             let fmt = self.config.data_format();
             // The platform isn't locked during the request: the gate check
@@ -260,6 +300,7 @@ impl<T: Transport> DataSetup<T> {
                 Ok(r) => {
                     info!("WDA data format: {r:?}");
                     out.format_done = true;
+                    out.port_done = true;
                 }
                 Err(e) => {
                     warn!("WDA Set Data Format: {e}");
@@ -365,6 +406,8 @@ pub struct Data<T: Transport> {
     pub calls: Vec<Call<T>>,
     /// Mux ids of setups in flight.
     pub reserved: Vec<u8>,
+    /// DPM Open Port done since the modem's services appeared.
+    pub port_open: bool,
     /// WDA Set Data Format done since the modem's services appeared.
     pub format_set: bool,
     /// Counts modem restarts, so a setup that spans one is dropped.
@@ -393,6 +436,7 @@ impl<T: Transport> Default for Data<T> {
             platform: None,
             calls: Vec::new(),
             reserved: Vec::new(),
+            port_open: false,
             format_set: false,
             generation: 0,
             profiles: Vec::new(),

@@ -106,7 +106,9 @@ process may only use `vendor.`-prefixed properties, hence the name.
 Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
 `qmimodem/gprs-context.c`, libqmi's message definitions):
 
-1. Once per modem start: WDA Set Data Format: raw IP, QMAP (v1) uplink
+1. Once per modem start: DPM Open Port (data endpoint, modem RX pipe 1,
+   TX pipe 9: the IPA v4.2 AP<->modem pipes), without which WDA fails with
+   QMI error 70; then WDA Set Data Format: raw IP, QMAP (v1) uplink
    and downlink, on the data endpoint.
 2. A free mux id 1..8 (`rmnet_data<mux-1>`); per IP family of the
    profile (`IP`, `IPV6`, `IPV4V6` = one call each, as ModemManager
@@ -141,11 +143,10 @@ a call is up):
 | Property | Default | |
 |---|---|---|
 | `vendor.radio.open.data` | unset (off) | `1` allows calls until a reboot or SIM change |
-| `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for Bind Mux Data Port and WDA (4 = EMBEDDED). **Unverified on mainline**: `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121) |
+| `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for DPM, WDA and Bind Mux Data Port (4 = EMBEDDED). `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121); the modem accepts it on mainline too |
 | `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
 
-Untested on the phone: the endpoint ids with the mainline IPA driver,
-whether doha's modem accepts plain QMAP without checksum offload (rmnet
+Untested on the phone: whether doha's modem accepts plain QMAP without checksum offload (rmnet
 then needs no `IFLA_RMNET_FLAGS` beyond ingress de-aggregation, its
 default), whether Packet Service Status reaches a client that registered
 for nothing (ModemManager relies on that), and the initial attach APN

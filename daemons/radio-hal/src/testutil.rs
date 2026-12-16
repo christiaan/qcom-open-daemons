@@ -8,7 +8,7 @@ use crate::data::DataPlatform;
 use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
 use crate::rmnet::Links;
 use qmi::uim::{app_state, app_type, card_state, pin_state};
-use qmi::{dms, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
+use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
 use qrtr::{Addr, CtrlPacket, PORT_CTRL};
 use ril_core::aidl::{RadioState, SignalStrength};
 use ril_core::Config;
@@ -401,7 +401,7 @@ pub enum LinkOp {
 }
 
 /// The data side of the mock modem: a new mock WDS service per client
-/// (so that each call leg gets its own indications), one WDA, and the
+/// (so that each call leg gets its own indications), one WDA, one DPM, and the
 /// properties and link operations, shared with the radio's platform.
 #[derive(Default)]
 pub struct DataSim {
@@ -412,6 +412,9 @@ pub struct DataSim {
     /// The WDS clients handed out, in order.
     pub wds: RefCell<Vec<Rc<MockSvc>>>,
     pub wda: RefCell<Option<Rc<MockSvc>>>,
+    pub dpm: RefCell<Option<Rc<MockSvc>>>,
+    /// The services DPM and WDA clients were made for, in order.
+    pub setup_order: RefCell<Vec<u32>>,
     pub props: Arc<Mutex<HashMap<String, String>>>,
     pub links: Arc<Mutex<Vec<LinkOp>>>,
     /// Make link creation fail.
@@ -437,6 +440,9 @@ impl DataSim {
         let wda_svc = MockSvc::new(0x30);
         wda_svc.reply(wda::msg::SET_DATA_FORMAT, ok(&[0x11, 4, 0, 2, 0, 0, 0]));
         *d.wda.borrow_mut() = Some(wda_svc);
+        let dpm_svc = MockSvc::new(0x31);
+        dpm_svc.reply(dpm::msg::OPEN_PORT, ok(&[]));
+        *d.dpm.borrow_mut() = Some(dpm_svc);
         DATA_SIM.with(|s| *s.borrow_mut() = Some(d.clone()));
         d
     }
@@ -455,6 +461,10 @@ impl DataSim {
 
     pub fn wda_svc(&self) -> Rc<MockSvc> {
         self.wda.borrow().clone().unwrap()
+    }
+
+    pub fn dpm_svc(&self) -> Rc<MockSvc> {
+        self.dpm.borrow().clone().unwrap()
     }
 
     /// The platform for [`Radio::set_data_platform`].
@@ -536,8 +546,21 @@ impl DataPlatform<MockT> for MockPlatform {
         let d = DATA_SIM
             .with(|s| s.borrow().clone())
             .expect("DataSim::new first");
+        d.setup_order.borrow_mut().push(wda::Wda::<MockT>::SERVICE);
         let svc = d.wda_svc();
         Ok(wda::Wda::new(qmi::Client::new(
+            MockT(svc.clone()),
+            svc.addr,
+        )))
+    }
+
+    fn dpm(&mut self) -> Result<dpm::Dpm<MockT>, qmi::Error> {
+        let d = DATA_SIM
+            .with(|s| s.borrow().clone())
+            .expect("DataSim::new first");
+        d.setup_order.borrow_mut().push(dpm::Dpm::<MockT>::SERVICE);
+        let svc = d.dpm_svc();
+        Ok(dpm::Dpm::new(qmi::Client::new(
             MockT(svc.clone()),
             svc.addr,
         )))

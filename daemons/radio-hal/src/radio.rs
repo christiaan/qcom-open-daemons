@@ -2189,6 +2189,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             mux,
             plan,
             profile: profile.clone(),
+            need_port: !self.data.port_open,
             need_format: !self.data.format_set,
             generation: self.data.generation,
             gate_epoch: self.data.gate_epoch,
@@ -2201,6 +2202,11 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// [`Radio::take_ending`]).
     pub fn finish_setup_data_call(&mut self, out: SetupOutcome<T>) -> (i32, DataCallResult) {
         self.data.reserved.retain(|&m| m != out.mux);
+        // Kept even if the call failed: once per modem start is enough.
+        if out.generation == self.data.generation {
+            self.data.port_open |= out.port_done;
+            self.data.format_set |= out.format_done;
+        }
         let legs = match out.legs {
             Ok(l) => l,
             Err(c) => return (error::NONE, DataCallResult::failure(c)),
@@ -2224,9 +2230,6 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 error::RADIO_NOT_AVAILABLE,
                 DataCallResult::failure(cause::ERROR_UNSPECIFIED),
             );
-        }
-        if out.format_done {
-            self.data.format_set = true;
         }
         if out.gate_epoch != self.data.gate_epoch || !self.data.gate_open() {
             warn!(
@@ -2412,8 +2415,10 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     }
 
     /// The modem left: its calls are gone with it. Deletes their links
-    /// and tells Android; the data format is set again next time.
+    /// and tells Android; the data port is opened and the data format set
+    /// again next time.
     fn drop_data_calls(&mut self) {
+        self.data.port_open = false;
         self.data.format_set = false;
         self.data.generation += 1;
         let calls: Vec<Call<T>> = self.data.calls.drain(..).collect();
@@ -4047,6 +4052,7 @@ mod data_tests {
     use super::*;
     use crate::data::{DataSetup, DEFAULT_EP, GATE_PROP};
     use crate::testutil::*;
+    use qmi::error_code;
     use qmi::wds::{self, ip_family, StartNetwork};
     use ril_core::data::protocol;
     use std::rc::Rc;
@@ -4282,6 +4288,7 @@ mod data_tests {
             assert_eq!(res.ifname, "");
         }
         assert!(d.wds.borrow().is_empty());
+        assert!(d.dpm_svc().sent_ids().is_empty());
         assert!(d.wda_svc().sent_ids().is_empty());
         assert!(d.link_ops().is_empty());
         assert!(r.data_call_list().is_empty());
@@ -4300,6 +4307,17 @@ mod data_tests {
         assert_eq!(res.dnses, vec!["192.0.2.53"]);
         assert_eq!((res.mtu_v4, res.mtu_v6), (1500, 1500));
 
+        // DPM Open Port once, before WDA: EMBEDDED, 1, RX 1, TX 9.
+        let dpm = d.dpm_svc();
+        assert_eq!(
+            *d.setup_order.borrow(),
+            vec![qmi::service::DPM, qmi::service::WDA]
+        );
+        assert_eq!(dpm.sent_ids(), vec![qmi::dpm::msg::OPEN_PORT]);
+        assert_eq!(
+            dpm.last(qmi::dpm::msg::OPEN_PORT).1,
+            vec![0x11, 17, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0]
+        );
         // WDA once: raw IP, QMAP both ways, the default endpoint.
         let wda = d.wda_svc();
         assert_eq!(wda.sent_ids(), vec![qmi::wda::msg::SET_DATA_FORMAT]);
@@ -4357,6 +4375,7 @@ mod data_tests {
             (error::NONE, 2, "rmnet_data1")
         );
         assert_eq!(res.protocol, protocol::IP);
+        assert_eq!(dpm.sent_ids().len(), 1);
         assert_eq!(wda.sent_ids().len(), 1);
         assert_eq!(
             d.wds_svc(2).last(wds::msg::BIND_MUX_DATA_PORT).1,
@@ -4534,10 +4553,48 @@ mod data_tests {
         d.set_prop(GATE_PROP, "0");
         check_gate(&mut r, Instant::now());
         d.set_prop(GATE_PROP, "1");
-        // The data format is set again.
+        // The data port is opened and the data format set again.
         let (e, _) = r.setup_data_call(&profile(protocol::IP));
         assert_eq!(e, error::NONE);
+        assert_eq!(d.dpm_svc().sent_ids().len(), 2);
         assert_eq!(d.wda_svc().sent_ids().len(), 2);
+    }
+
+    #[test]
+    fn dpm_refusal_leaves_it_to_wda() {
+        let (_m, d, mut r) = setup(true);
+        // Refused, WDA refuses too: no call, and both are asked again.
+        d.dpm_svc()
+            .reply(qmi::dpm::msg::OPEN_PORT, fail(error_code::NO_EFFECT, &[]));
+        d.wda_svc()
+            .reply(qmi::wda::msg::SET_DATA_FORMAT, fail(70, &[]));
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::ERROR_UNSPECIFIED));
+        assert!(d.wds.borrow().is_empty());
+        // Refused, but WDA takes the format (the port was open already).
+        d.wda_svc().reply(qmi::wda::msg::SET_DATA_FORMAT, ok(&[]));
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.cause, cause::NONE);
+        assert_eq!(d.dpm_svc().sent_ids().len(), 2);
+        // Done for this modem start.
+        r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(d.dpm_svc().sent_ids().len(), 2);
+        assert_eq!(d.wda_svc().sent_ids().len(), 2);
+    }
+
+    /// A refused call doesn't make the next one open the port again.
+    #[test]
+    fn data_path_set_up_once_despite_a_failed_call() {
+        let (_m, d, mut r) = setup(true);
+        d.next_wds
+            .borrow_mut()
+            .push_back(vec![(wds::msg::START_NETWORK, fail(wds::CALL_FAILED, &[]))]);
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_ne!(res.cause, cause::NONE);
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.cause, cause::NONE);
+        assert_eq!(d.dpm_svc().sent_ids().len(), 1);
+        assert_eq!(d.wda_svc().sent_ids().len(), 1);
     }
 
     #[test]
