@@ -99,11 +99,12 @@ impl<C: Callbacks + Send> Shared<C> {
     }
 
     /// `deactivateDataCall`: Stop Network and the link removal run
-    /// without the lock.
+    /// without the lock; then Android gets `dataCallListChanged`.
     pub fn deactivate_data_call(&self, cid: i32) -> i32 {
         match self.with(|r| r.begin_deactivate_data_call(cid)) {
             Ok(t) => {
                 t.run();
+                self.with(|r| r.finish_deactivate_data_call(cid));
                 crate::radio::error::NONE
             }
             Err(e) => e,

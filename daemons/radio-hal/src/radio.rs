@@ -2343,18 +2343,32 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     }
 
     /// `deactivateDataCall` step 1: takes the call out of the list; run
-    /// the [`Teardown`] without the lock.
+    /// the [`Teardown`] without the lock, then
+    /// [`Radio::finish_deactivate_data_call`]. The mux id stays reserved
+    /// until then, or the teardown could delete a new call's link.
     pub fn begin_deactivate_data_call(&mut self, cid: i32) -> Result<Teardown<T>, i32> {
         let Some(i) = self.data.calls.iter().position(|c| c.cid() == cid) else {
             return Err(error::INVALID_CALL_ID);
         };
         let platform = self.data.platform.clone().expect("calls need a platform");
         info!("deactivateDataCall {cid}");
+        let call = self.data.calls.remove(i);
+        self.data.reserved.push(call.mux);
         Ok(Teardown {
             platform,
-            call: self.data.calls.remove(i),
+            call,
             stop: true,
         })
+    }
+
+    /// `deactivateDataCall` step 3: tells Android the calls that are left.
+    /// The AIDL contract asks for it ("an unsolDataCallListChanged() must
+    /// be sent when data connection is deactivated"), and Android's
+    /// `DataNetwork` stays in its disconnecting state, the network listed
+    /// as connected, until the call is missing from the list.
+    pub fn finish_deactivate_data_call(&mut self, cid: i32) {
+        self.data.reserved.retain(|&m| i32::from(m) != cid);
+        self.cb.data_call_list_changed(&self.data_call_list());
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2362,6 +2376,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         match self.begin_deactivate_data_call(cid) {
             Ok(t) => {
                 t.run();
+                self.finish_deactivate_data_call(cid);
                 error::NONE
             }
             Err(e) => e,
@@ -4408,7 +4423,9 @@ mod data_tests {
     fn deactivate_stops_and_deletes() {
         let (_m, d, mut r) = setup(true);
         r.setup_data_call(&profile(protocol::IPV4V6));
+        r.callbacks().clear();
         assert_eq!(r.deactivate_data_call(1), error::NONE);
+        assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![])]);
         // Handles 0x100 and 0x101 (one per client).
         assert_eq!(
             d.wds_svc(0).last(wds::msg::STOP_NETWORK).1,
@@ -4420,8 +4437,33 @@ mod data_tests {
         );
         assert_eq!(d.link_ops()[1], LinkOp::Delete("rmnet_data0".into()));
         assert!(r.data_call_list().is_empty());
+        // No such call: nothing changed, nothing to tell.
         assert_eq!(r.deactivate_data_call(1), error::INVALID_CALL_ID);
+        assert_eq!(r.callbacks().log().len(), 1);
         // The mux is free again.
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data0");
+    }
+
+    #[test]
+    fn deactivate_tells_android_after_the_teardown() {
+        let (_m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IP));
+        r.setup_data_call(&profile(protocol::IP));
+        r.callbacks().clear();
+        let t = r.begin_deactivate_data_call(1).ok().unwrap();
+        assert!(r.callbacks().log().is_empty());
+        // A call set up meanwhile doesn't take the mux being torn down.
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data2");
+        t.run();
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        r.finish_deactivate_data_call(1);
+        assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![2, 3])]);
+        // Free again.
         let (_, res) = r.setup_data_call(&profile(protocol::IP));
         assert_eq!(res.ifname, "rmnet_data0");
     }

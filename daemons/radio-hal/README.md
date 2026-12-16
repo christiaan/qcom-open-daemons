@@ -136,7 +136,9 @@ single-stack); if none comes up the result carries the cause: WDS's
 verbose 3GPP cause when Android knows it (it is the TS 24.008/24.301
 value `DataCallFailCause` uses), else the internal verbose reason or the
 generic reason matched by name (ril-core `data`). `deactivateDataCall`
-sends Stop Network on each client, closes them and deletes the link. A
+sends Stop Network on each client, closes them, deletes the link and then
+sends `dataCallListChanged` (Android keeps the network as connected until
+the call is missing from that list). A
 Packet Service Status `DISCONNECTED` drops that family and takes its
 address off the link; a call with
 none left is removed, its link deleted, and Android gets
