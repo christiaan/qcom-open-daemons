@@ -12,21 +12,29 @@ use qmi::{dms, nas, uim, voice, wda, wds, wms};
 use ril_core::data::{DataCallResult, DataProfile};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long one wait for a modem service lasts before it is logged and
 /// started again.
 const SERVICE_WAIT: Duration = Duration::from_secs(60);
 
-/// How long to wait for the Voice service once the others are up.
-const VOICE_WAIT: Duration = Duration::from_secs(5);
+/// How long to wait for the Voice service once the others are up, before
+/// attaching without it. A published service answers the lookup at once.
+const VOICE_WAIT: Duration = Duration::from_millis(500);
+/// One background wait for a Voice service that wasn't there: how soon
+/// the waiting thread notices that the modem left.
+const VOICE_RETRY: Duration = Duration::from_secs(5);
 
 /// One slot's radio behind a mutex, plus an eventfd that wakes the modem
 /// thread when a binder thread saw the modem leave.
 pub struct Shared<C: Callbacks + Send> {
     radio: Mutex<Radio<qrtr::Socket, C>>,
     wake: OwnedFd,
+    /// Counts detaches (changed under the radio's lock), so that a late
+    /// Voice client isn't given to another start of the modem.
+    detaches: AtomicU64,
 }
 
 impl<C: Callbacks + Send> Shared<C> {
@@ -40,6 +48,7 @@ impl<C: Callbacks + Send> Shared<C> {
             radio: Mutex::new(radio),
             // SAFETY: `fd` is a new descriptor nobody else owns.
             wake: unsafe { OwnedFd::from_raw_fd(fd) },
+            detaches: AtomicU64::new(0),
         })
     }
 
@@ -114,14 +123,50 @@ impl<C: Callbacks + Send> Shared<C> {
     }
 
     /// The modem thread: never returns.
-    pub fn run(&self) -> ! {
+    pub fn run(self: &Arc<Self>) -> !
+    where
+        C: 'static,
+    {
         loop {
             let clients = connect();
+            let voice = clients.voice.is_some();
             self.with(|r| r.attach(clients));
             info!("attached to the modem's DMS, NAS, UIM and WMS services");
+            if !voice {
+                let (me, n) = (self.clone(), self.detaches.load(Ordering::Relaxed));
+                let t = std::thread::Builder::new().name("voice-wait".into());
+                if let Err(e) = t.spawn(move || me.wait_for_voice(n)) {
+                    error!("voice-wait thread: {e}; no calls until the modem restarts");
+                }
+            }
             self.serve();
-            self.with(|r| r.detach());
+            self.with(|r| {
+                r.detach();
+                self.detaches.fetch_add(1, Ordering::Relaxed);
+            });
             warn!("modem services gone; waiting for them to come back");
+        }
+    }
+
+    /// Waits for the Voice service the modem didn't have at attach number
+    /// `n`, without holding the radio's lock, and adds it. Gives up when
+    /// the modem leaves: the next attach looks again.
+    fn wait_for_voice(&self, n: u64) {
+        while self.detaches.load(Ordering::Relaxed) == n {
+            match voice::Voice::connect(VOICE_RETRY) {
+                Ok(v) => {
+                    self.with(|r| {
+                        if self.detaches.load(Ordering::Relaxed) == n {
+                            r.attach_voice(v);
+                        }
+                    });
+                    // Its socket joins the poll.
+                    self.wake();
+                    return;
+                }
+                Err(qmi::Error::Timeout) => {}
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
         }
     }
 
@@ -226,7 +271,7 @@ fn connect() -> Clients<qrtr::Socket> {
                 wms: wms::Wms::connect(SERVICE_WAIT)?,
                 wms_tx: Some(wms::Wms::connect(SERVICE_WAIT)?),
                 // The modem publishes it with the others; if not, SMS and
-                // registration still work.
+                // registration work without it and `wait_for_voice` adds it.
                 voice: voice::Voice::connect(VOICE_WAIT).ok(),
             })
         })();

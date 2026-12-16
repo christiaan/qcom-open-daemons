@@ -596,11 +596,23 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         info!("MT SMS route: {:?}", self.sms_route);
     }
 
+    /// Adds the Voice service of an attached modem that published it after
+    /// [`Radio::attach`].
+    pub fn attach_voice(&mut self, v: voice::Voice<T>) {
+        let Some(c) = self.clients.as_mut() else {
+            return;
+        };
+        info!("the modem's Voice service appeared");
+        c.voice = Some(v);
+        self.setup_voice();
+        self.drain();
+    }
+
     /// Voice: call status indications on, and the call list read once (a
     /// call may already be up after a HAL restart).
     fn setup_voice(&mut self) {
         let Some(v) = self.clients.as_mut().and_then(|c| c.voice.as_mut()) else {
-            warn!("the modem has no Voice service: no calls");
+            warn!("the modem has no Voice service (yet): no calls");
             return;
         };
         let r = v.register_indications(true, TIMEOUT);
@@ -3655,6 +3667,21 @@ mod tests {
         assert_eq!(r.dial("112", 0), error::RADIO_NOT_AVAILABLE);
         assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
         assert!(!r.is_gone());
+
+        // It appears later, with a call already ringing.
+        m.voice.reply(
+            voice::msg::GET_ALL_CALL_INFO,
+            ok(&call_list(&[(1, cs::INCOMING, MT, "123")])),
+        );
+        r.callbacks().clear();
+        r.attach_voice(m.clients().voice.unwrap());
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+        assert_eq!(m.voice.payloads(voice::msg::INDICATION_REGISTER).len(), 2);
+        assert_eq!(r.current_calls().1.len(), 1);
+        // Too late: the modem left.
+        r.detach();
+        r.attach_voice(m.clients().voice.unwrap());
+        assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
     }
 
     #[test]

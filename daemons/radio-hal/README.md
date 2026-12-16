@@ -180,8 +180,9 @@ names them for Qualcomm devices).
   and mock links; `src/rmnet.rs`: rtnetlink messages for rmnet links
   and the `Links` implementation.
 - `src/service.rs` (Linux, Android): the modem thread. Waits for DMS, NAS,
-  UIM and WMS (and briefly Voice) on QRTR, attaches, polls the sockets and applies what
-  arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the
+  UIM and WMS on QRTR (Voice for at most 0.5 s; if it isn't there, a
+  background thread adds it once it appears), attaches, polls the sockets
+  and applies what arrives; on `DEL_SERVER` (modem restart) detaches (Android sees the
   radio `UNAVAILABLE`) and waits again. Binder threads run requests on
   the slot under the same mutex (blocking QMI requests, 5 s timeout
   each, 45 s for WMS Raw Send, which waits for the network) and answer
