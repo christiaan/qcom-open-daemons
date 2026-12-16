@@ -3,7 +3,7 @@
 //! A blocking QMI client for one service.
 
 use crate::message::{MessageType, MAX_MESSAGE_LEN};
-use crate::{Error, Message, Transport};
+use crate::{guard, service, Error, Message, Transport};
 use qrtr::{Addr, CtrlPacket};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ pub type IndicationHandler = Box<dyn FnMut(Message) + Send>;
 pub struct Client<T: Transport> {
     transport: T,
     server: Addr,
+    /// The QMI service at `server`, for the emergency call guard.
+    service: Option<u32>,
     next_txn: u16,
     gone: bool,
     indications: VecDeque<Message>,
@@ -40,11 +42,15 @@ pub struct Client<T: Transport> {
 }
 
 impl<T: Transport> Client<T> {
-    /// A client for the service at `server`, over `transport`.
+    /// A client for the service at `server`, over `transport`. Until it is
+    /// told which service that is (by a typed client's `new`, or
+    /// [`Client::for_service`]), the emergency call guard treats it as Voice
+    /// and refuses most requests.
     pub fn new(transport: T, server: Addr) -> Self {
         Client {
             transport,
             server,
+            service: None,
             next_txn: 1,
             gone: false,
             indications: VecDeque::new(),
@@ -52,6 +58,15 @@ impl<T: Transport> Client<T> {
             awaiting: None,
             buf: vec![0; MAX_MESSAGE_LEN],
         }
+    }
+
+    /// Says which QMI service this client talks to, see [`crate::guard`].
+    /// A Voice client stays one.
+    pub fn for_service(mut self, service: u32) -> Self {
+        if self.service != Some(service::VOICE) {
+            self.service = Some(service);
+        }
+        self
     }
 
     pub fn server(&self) -> Addr {
@@ -81,7 +96,8 @@ impl<T: Transport> Client<T> {
 
     /// Sends request `msg_id` with `payload` (TLVs) and waits up to
     /// `timeout` for the matching response. The response's result TLV is
-    /// not checked; see [`Message::check_result`].
+    /// not checked; see [`Message::check_result`]. Every request passes the
+    /// emergency call guard first; [`Error::Blocked`] means nothing was sent.
     pub fn request(
         &mut self,
         msg_id: u16,
@@ -94,7 +110,9 @@ impl<T: Transport> Client<T> {
         let deadline = Instant::now() + timeout;
         let txn = self.alloc_txn();
         let msg = Message::new(MessageType::Request, txn, msg_id, payload.to_vec())?;
-        self.transport.send_to(self.server, &msg.encode())?;
+        let datagram = msg.encode();
+        guard::check(self.service, &datagram).map_err(Error::Blocked)?;
+        self.transport.send_to(self.server, &datagram)?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -275,7 +293,7 @@ impl Client<qrtr::Socket> {
     pub fn connect(service: u32, instance: u32, timeout: Duration) -> Result<Self, Error> {
         let sock = qrtr::Socket::open()?;
         match sock.wait_for_service(service, instance, timeout)? {
-            Some(rec) => Ok(Client::new(sock, rec.addr())),
+            Some(rec) => Ok(Client::new(sock, rec.addr()).for_service(rec.service)),
             None => Err(Error::Timeout),
         }
     }
@@ -348,7 +366,7 @@ mod tests {
                 ),
             ]
         });
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         let resp = c.request(0x20, &[], T).unwrap();
         resp.check_result().unwrap();
         assert_eq!(resp.get::<u32>(0x10), Ok(Some(4)));
@@ -366,7 +384,7 @@ mod tests {
     #[test]
     fn timeout_without_response() {
         let mock = Mock::default();
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         assert!(matches!(c.request(1, &[], T), Err(Error::Timeout)));
         // The late response for txn 1 is dropped by the next request (txn 2).
         mock.push(SERVER, msg(MessageType::Response, 1, 1, &ok_payload(0)));
@@ -403,7 +421,7 @@ mod tests {
             Addr::new(0, PORT_CTRL),
             CtrlPacket::DelServer(rec).encode().to_vec(),
         );
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         assert!(matches!(c.request(1, &[], T), Err(Error::ServiceGone)));
         assert!(c.is_gone());
         assert!(matches!(c.request(1, &[], T), Err(Error::ServiceGone)));
@@ -415,7 +433,7 @@ mod tests {
             Addr::new(0, PORT_CTRL),
             CtrlPacket::Bye { node: SERVER.node }.encode().to_vec(),
         );
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         assert!(matches!(c.process(Some(T)), Err(Error::ServiceGone)));
     }
 
@@ -425,7 +443,7 @@ mod tests {
         mock.push(SERVER, msg(MessageType::Indication, 1, 0x31, &[]));
         mock.push(SERVER, msg(MessageType::Indication, 2, 0x32, &[]));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         let s = seen.clone();
         c.set_indication_handler(move |m| s.lock().unwrap().push(m.msg_id()));
         assert!(c.process(Some(T)).unwrap());
@@ -447,7 +465,7 @@ mod tests {
             let p = TlvWriter::new().put(RESULT_TLV, &r).finish().unwrap();
             vec![(SERVER, msg(MessageType::Response, h.txn_id, h.msg_id, &p))]
         });
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         c.call(1, &[], T).unwrap();
         assert!(matches!(c.call(2, &[], T), Err(Error::Qmi(r)) if r.error == 94));
     }
@@ -458,7 +476,7 @@ mod tests {
         mock.push(SERVER, msg(MessageType::Indication, 1, 0x26, &[]));
         mock.push(SERVER, msg(MessageType::Indication, 2, 0x4a, &[]));
         mock.push(SERVER, msg(MessageType::Indication, 3, 0x26, &[]));
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         let m = c.wait_for_indication(0x4a, T).unwrap().unwrap();
         assert_eq!(m.txn_id(), 2);
         // The one before it is still queued; the one after is not read yet.
@@ -483,7 +501,7 @@ mod tests {
     #[test]
     fn txn_ids_wrap_and_skip_zero() {
         let mock = Mock::default();
-        let mut c = Client::new(&mock, SERVER);
+        let mut c = Client::new(&mock, SERVER).for_service(service::DMS);
         c.next_txn = u16::MAX;
         assert_eq!(c.alloc_txn(), u16::MAX);
         assert_eq!(c.alloc_txn(), 1);

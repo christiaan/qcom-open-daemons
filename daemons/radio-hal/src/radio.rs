@@ -44,6 +44,7 @@ pub mod error {
     pub use ril_core::aidl::radio_error::*;
     pub const MODEM_ERR: i32 = 40;
     pub const INVALID_CALL_ID: i32 = 47;
+    pub const OPERATION_NOT_ALLOWED: i32 = 54;
 }
 
 /// The modem's QMI services one slot uses.
@@ -274,6 +275,10 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
     match e {
         qmi::Error::ServiceGone | qmi::Error::Io(_) => error::RADIO_NOT_AVAILABLE,
         qmi::Error::Qmi(_) => error::MODEM_ERR,
+        // The emergency call guard. Android shows a call that ended; it
+        // doesn't try again or another way (GsmCdmaCallTracker only polls
+        // the call list after a dial, whatever the error).
+        qmi::Error::Blocked(_) => error::OPERATION_NOT_ALLOWED,
         qmi::Error::Timeout | qmi::Error::Encode(_) | qmi::Error::Decode(_) => error::INTERNAL_ERR,
     }
 }
@@ -3719,6 +3724,34 @@ mod tests {
         r.detach();
         r.attach_voice(m.clients().voice.unwrap());
         assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
+    }
+
+    /// The emergency call guard (`qmi::guard`): Android gets an error, the
+    /// modem nothing, and the radio stays as it was.
+    #[test]
+    fn emergency_numbers_never_reach_the_modem() {
+        if !qmi::guard::ACTIVE {
+            return;
+        }
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(voice::msg::DIAL_CALL, ok(&[0x10, 1, 0, 1]));
+        let mut r = m.radio();
+        r.callbacks().clear();
+        for n in ["112", "911", "08", "+112", "+31112", "0112", "1233"] {
+            for clir in 0..=2 {
+                assert_eq!(r.dial(n, clir), error::OPERATION_NOT_ALLOWED, "{n} {clir}");
+            }
+        }
+        assert!(m.voice.payloads(voice::msg::DIAL_CALL).is_empty());
+        assert!(r.callbacks().log().is_empty());
+        assert!(!r.is_gone());
+        // An ordinary number still goes out.
+        assert_eq!(r.dial("0201234567", 2), error::NONE);
+        assert_eq!(
+            m.voice.payloads(voice::msg::DIAL_CALL),
+            vec![voice::dial_request("*31#0201234567", None).unwrap()]
+        );
     }
 
     #[test]

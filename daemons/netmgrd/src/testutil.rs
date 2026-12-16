@@ -276,6 +276,6 @@ impl QmiConnector for MockQmi {
             qmi: self.clone(),
             inbox: RefCell::new(VecDeque::new()),
         };
-        Ok(Client::new(t, Addr::new(0, svc)))
+        Ok(Client::new(t, Addr::new(0, svc)).for_service(svc))
     }
 }

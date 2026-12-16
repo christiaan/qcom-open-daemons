@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+// The emergency call guard (src/guard.rs) is on: this module sets no
+// `features`. A build that can call 112, 911 and so on for real needs
+//     features: ["allow-real-emergency-calls"],
+// here. Only the owner decides to add it (doha_android#295).
 rust_library {
     name: "libqmi_rust",
     crate_name: "qmi",

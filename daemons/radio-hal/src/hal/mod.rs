@@ -273,6 +273,12 @@ fn property(name: &str) -> String {
 
 pub fn main() -> ExitCode {
     info!("starting");
+    // Phone tests check for this line before they dial anything (#295).
+    if qmi::guard::ACTIVE {
+        info!("emergency call guard ON: this build can't call emergency numbers");
+    } else {
+        warn!("emergency call guard OFF: this build can call emergency numbers");
+    }
     let ind = Arc::new(Indications::default());
     // Limited service is reported as emergency only (`_EM`) even though
     // IRadioVoice has no emergencyDial yet: Android then shows "emergency calls

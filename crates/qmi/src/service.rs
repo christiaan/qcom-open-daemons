@@ -64,7 +64,9 @@ macro_rules! typed_client {
 
             /// Wraps a client already pointed at the service.
             pub fn new(client: $crate::Client<T>) -> Self {
-                $name { client }
+                $name {
+                    client: client.for_service($service),
+                }
             }
 
             /// The underlying client, for indications and other messages.

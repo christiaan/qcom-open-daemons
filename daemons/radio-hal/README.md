@@ -250,6 +250,33 @@ in `out/` (`AOSP=~/android/doha-24.0 gen/typecheck-android.sh`; writes
 only to `/tmp`). It passes with no warnings on the LineageOS 24 tree;
 the service hasn't been built by Soong or run yet.
 
+## Emergency call guard
+
+This service can't place an emergency call yet (`emergencyDial` answers
+`REQUEST_NOT_SUPPORTED`), and every build has a guard that keeps it from
+doing so by accident (`crates/qmi/src/guard.rs`, doha_android#295). It
+sits right before the only `send_to` of `qmi::Client`, so every request to
+the Voice service passes it. It refuses: a dial with any call type but
+voice; a dial to an emergency number, to any number of up to 6 digits
+(the SIM's own emergency numbers can't be longer) or to one that isn't
+plain digits; a message it can't parse; and every Voice message not on its
+allow-list, so also USSD and supplementary services. Short service numbers
+such as a voicemail code are refused too. `dial` then answers
+`OPERATION_NOT_ALLOWED`, which Android shows as a call that ended, without
+trying again. The log says why, without the number.
+
+At start the service logs `emergency call guard ON`. Don't dial anything
+in a phone test if that line is missing.
+
+The guard is on unless the `qmi` crate is built with the feature
+`allow-real-emergency-calls` (`features` of `libqmi_rust` in
+`crates/qmi/Android.bp`). **Only the owner decides to switch it off.** It
+must be off in a build meant for daily use, or 112 can't work there.
+
+It doesn't cover calls the modem starts by itself (SIM toolkit, eCall),
+SMS, or other programs that talk to the modem without the `qmi` crate.
+Don't run the radio VTS on a phone: it dials 911.
+
 ## Product integration (doha mainline, `amogus_doha_mainline`)
 
 1. Make this repository visible to Soong (e.g. `vendor/open/qcom-daemons`)

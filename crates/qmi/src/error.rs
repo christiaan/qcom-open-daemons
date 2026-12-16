@@ -2,6 +2,7 @@
 
 //! Error types.
 
+use crate::guard::Blocked;
 use crate::ResponseResult;
 use std::fmt;
 use std::io;
@@ -49,6 +50,8 @@ pub enum Error {
     Decode(DecodeError),
     /// The response's result TLV reports failure.
     Qmi(ResponseResult),
+    /// The emergency call guard refused the request; it was not sent.
+    Blocked(Blocked),
 }
 
 impl fmt::Display for EncodeError {
@@ -91,6 +94,7 @@ impl fmt::Display for Error {
             Error::Encode(e) => write!(f, "encode: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Qmi(r) => write!(f, "QMI error: result {} error {}", r.result, r.error),
+            Error::Blocked(b) => write!(f, "{b}"),
         }
     }
 }

@@ -32,6 +32,9 @@
 //!   `Debug` hides the value; PINs and PUKs exist only as [`uim::Pin`],
 //!   which prints nothing.
 //!
+//! [`guard`] keeps every client from starting an emergency call, unless the
+//! crate is built with the feature `allow-real-emergency-calls`.
+//!
 //! Both are blocking with timeouts and generic over a [`Transport`], which
 //! [`qrtr::Socket`] implements on Linux and Android. The socket's fd can be
 //! polled, so an async wrapper can be added later without changing this
@@ -57,6 +60,7 @@
 
 mod client;
 mod error;
+pub mod guard;
 mod message;
 mod sensitive;
 mod server;
