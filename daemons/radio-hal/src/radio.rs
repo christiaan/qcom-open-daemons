@@ -683,7 +683,24 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         while let Some(ev) = queue.pop_front() {
             let card_status = matches!(ev, Event::CardStatus(_));
             match &ev {
-                Event::CardStatus(cs) => self.card = Some(cs.clone()),
+                Event::CardStatus(cs) => {
+                    // The raw QMI card, before ril-core maps it (an error
+                    // state collapses to STATE_ERROR and drops the code).
+                    // State, error code and application count only: no
+                    // AID, ICCID or IMSI (doha_android#251).
+                    let slot = self.state.config().slot as usize;
+                    if let Some(c) = cs.cards.get(slot) {
+                        info!(
+                            "UIM card status: slot {slot} {} (error {}), {} application(s)",
+                            uim::card_state::name(c.state),
+                            c.error,
+                            c.applications.len()
+                        );
+                    } else {
+                        info!("UIM card status: slot {slot} not listed");
+                    }
+                    self.card = Some(cs.clone());
+                }
                 Event::ModemGone => {
                     self.card = None;
                     self.mode = None;
