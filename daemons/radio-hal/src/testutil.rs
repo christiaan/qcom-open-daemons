@@ -428,6 +428,14 @@ pub struct DataSim {
     pub links: Arc<Mutex<Vec<LinkOp>>>,
     /// Make link creation fail.
     pub link_fail: Arc<Mutex<bool>>,
+    /// Make link creation fail when the link gets an IPv6 address.
+    pub link_fail_v6: Arc<Mutex<bool>>,
+    /// The MTU of the parent netdev; 0: 1500.
+    pub parent_mtu: Arc<Mutex<u32>>,
+    /// No DPM service: connecting to it fails with a timeout.
+    pub dpm_absent: std::cell::Cell<bool>,
+    /// Runs when a WDA client is made, before its request.
+    pub wda_hook: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 thread_local! {
@@ -483,6 +491,8 @@ impl DataSim {
             links: MockLinks {
                 ops: self.links.clone(),
                 fail: self.link_fail.clone(),
+                fail_v6: self.link_fail_v6.clone(),
+                parent_mtu: self.parent_mtu.clone(),
             },
         })
     }
@@ -498,6 +508,8 @@ pub fn started(h: u32) -> Vec<u8> {
 struct MockLinks {
     ops: Arc<Mutex<Vec<LinkOp>>>,
     fail: Arc<Mutex<bool>>,
+    fail_v6: Arc<Mutex<bool>>,
+    parent_mtu: Arc<Mutex<u32>>,
 }
 
 impl Links for MockLinks {
@@ -505,6 +517,9 @@ impl Links for MockLinks {
     fn create(&mut self, l: &LinkSpec) -> io::Result<u32> {
         if *self.fail.lock().unwrap() {
             return Err(io::Error::from_raw_os_error(1));
+        }
+        if *self.fail_v6.lock().unwrap() && l.addresses.iter().any(|(a, _)| a.is_ipv6()) {
+            return Err(io::Error::from_raw_os_error(13));
         }
         self.ops.lock().unwrap().push(LinkOp::Create {
             name: l.name.clone(),
@@ -517,7 +532,11 @@ impl Links for MockLinks {
                 .map(|(a, p)| format!("{a}/{p}"))
                 .collect(),
         });
-        Ok(link_mtu(l.mtu, 1500))
+        let parent = match *self.parent_mtu.lock().unwrap() {
+            0 => 1500,
+            m => m,
+        };
+        Ok(link_mtu(l.mtu, parent))
     }
     fn remove_address(&mut self, name: &str, a: IpAddr, len: u8) -> io::Result<()> {
         let op = LinkOp::RemoveAddress(name.into(), format!("{a}/{len}"));
@@ -569,6 +588,9 @@ impl DataPlatform<MockT> for MockPlatform {
             .with(|s| s.borrow().clone())
             .expect("DataSim::new first");
         d.setup_order.borrow_mut().push(wda::Wda::<MockT>::SERVICE);
+        if let Some(f) = d.wda_hook.borrow().as_ref() {
+            f();
+        }
         let svc = d.wda_svc();
         Ok(wda::Wda::new(qmi::Client::new(
             MockT(svc.clone()),
@@ -580,6 +602,9 @@ impl DataPlatform<MockT> for MockPlatform {
         let d = DATA_SIM
             .with(|s| s.borrow().clone())
             .expect("DataSim::new first");
+        if d.dpm_absent.get() {
+            return Err(qmi::Error::Timeout);
+        }
         d.setup_order.borrow_mut().push(dpm::Dpm::<MockT>::SERVICE);
         let svc = d.dpm_svc();
         Ok(dpm::Dpm::new(qmi::Client::new(

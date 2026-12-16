@@ -12,7 +12,9 @@
 //! for the unsolicited indications. Everything in this module runs on the
 //! host against a mock transport.
 
-use crate::data::{self as dat, Call, Data, DataPlatform, DataSetup, SetupOutcome, Teardown};
+use crate::data::{
+    self as dat, Call, Data, DataPlatform, DataSetup, MuxGuard, SetupOutcome, Teardown,
+};
 use qmi::uim;
 use qmi::{dms, nas, voice, wms, Message, Sensitive, Transport};
 use ril_core::aidl::{
@@ -2187,7 +2189,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             "setupDataCall: APN {:?}, families {:?}, mux {mux}, endpoint {:?} on {}",
             profile.apn, plan.families, config.ep, config.dev
         );
-        self.data.reserved.push(mux);
+        let guard = MuxGuard::new(&self.data.reserved, mux);
         Ok(DataSetup {
             platform,
             config,
@@ -2197,7 +2199,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             need_port: !self.data.port_open,
             need_format: !self.data.format_set,
             generation: self.data.generation,
-            gate_epoch: self.data.gate_epoch,
+            gate_epoch: self.data.epoch(),
+            epoch_now: self.data.gate_epoch.clone(),
+            guard,
         })
     }
 
@@ -2206,7 +2210,6 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// closing of the gate is undone (the latter by the caller, with
     /// [`Radio::take_ending`]).
     pub fn finish_setup_data_call(&mut self, out: SetupOutcome<T>) -> (i32, DataCallResult) {
-        self.data.reserved.retain(|&m| m != out.mux);
         // Kept even if the call failed: once per modem start is enough.
         if out.generation == self.data.generation {
             self.data.port_open |= out.port_done;
@@ -2226,27 +2229,19 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         };
         if out.generation != self.data.generation {
             warn!("data call on {} outlived the modem; ending it", call.ifname);
-            Teardown {
-                platform: out.platform,
-                call,
-                stop: false,
-            }
-            .run();
+            self.data.teardown(out.platform, call, false).run();
             return (
                 error::RADIO_NOT_AVAILABLE,
                 DataCallResult::failure(cause::ERROR_UNSPECIFIED),
             );
         }
-        if out.gate_epoch != self.data.gate_epoch || !self.data.gate_open() {
+        if out.gate_epoch != self.data.epoch() || !self.data.gate_open() {
             warn!(
                 "mobile data was closed during the setup of {}; ending it",
                 call.ifname
             );
-            self.data.ending.push(Teardown {
-                platform: out.platform,
-                call,
-                stop: true,
-            });
+            let t = self.data.teardown(out.platform, call, true);
+            self.data.ending.push(t);
             return (
                 error::REQUEST_NOT_SUPPORTED,
                 DataCallResult::failure(cause::DATA_SETTINGS_DISABLED),
@@ -2257,12 +2252,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let before = call.addresses();
         if let Some(c) = drop_lost_legs(&mut call) {
             if call.legs.is_empty() {
-                Teardown {
-                    platform: out.platform,
-                    call,
-                    stop: false,
-                }
-                .run();
+                self.data.teardown(out.platform, call, false).run();
                 return (error::NONE, DataCallResult::failure(c));
             }
             call.remove_lost_addresses(&out.platform, &before);
@@ -2322,12 +2312,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             "mobile data closed with {} call(s) up: ending them",
             self.data.calls.len()
         );
-        for call in self.data.calls.drain(..) {
-            self.data.ending.push(Teardown {
-                platform: platform.clone(),
-                call,
-                stop: true,
-            });
+        for call in std::mem::take(&mut self.data.calls) {
+            let t = self.data.teardown(platform.clone(), call, true);
+            self.data.ending.push(t);
         }
         self.cb.data_call_list_changed(&[]);
     }
@@ -2343,7 +2330,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         (
             self.data.calls.iter().map(|c| c.legs.len()).sum(),
             self.data.gate_latched,
-            self.data.gate_epoch,
+            self.data.epoch(),
         )
     }
 
@@ -2358,12 +2345,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let platform = self.data.platform.clone().expect("calls need a platform");
         info!("deactivateDataCall {cid}");
         let call = self.data.calls.remove(i);
-        self.data.reserved.push(call.mux);
-        Ok(Teardown {
-            platform,
-            call,
-            stop: true,
-        })
+        Ok(self.data.teardown(platform, call, true))
     }
 
     /// `deactivateDataCall` step 3: tells Android the calls that are left.
@@ -2371,8 +2353,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// be sent when data connection is deactivated"), and Android's
     /// `DataNetwork` stays in its disconnecting state, the network listed
     /// as connected, until the call is missing from the list.
-    pub fn finish_deactivate_data_call(&mut self, cid: i32) {
-        self.data.reserved.retain(|&m| i32::from(m) != cid);
+    pub fn finish_deactivate_data_call(&mut self) {
         self.cb.data_call_list_changed(&self.data_call_list());
     }
 
@@ -2381,7 +2362,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         match self.begin_deactivate_data_call(cid) {
             Ok(t) => {
                 t.run();
-                self.finish_deactivate_data_call(cid);
+                self.finish_deactivate_data_call();
                 error::NONE
             }
             Err(e) => e,
@@ -2421,12 +2402,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             if call.legs.is_empty() {
                 let call = self.data.calls.remove(i);
                 if let Some(p) = self.data.platform.clone() {
-                    Teardown {
-                        platform: p,
-                        call,
-                        stop: false,
-                    }
-                    .run();
+                    self.data.teardown(p, call, false).run();
                 }
             } else {
                 if let Some(p) = &self.data.platform {
@@ -2454,12 +2430,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
         if let Some(p) = self.data.platform.clone() {
             for call in calls {
-                Teardown {
-                    platform: p.clone(),
-                    call,
-                    stop: false,
-                }
-                .run();
+                self.data.teardown(p.clone(), call, false).run();
             }
         }
         self.cb.data_call_list_changed(&[]);
@@ -4494,7 +4465,7 @@ mod data_tests {
             d.link_ops().last(),
             Some(&LinkOp::Delete("rmnet_data0".into()))
         );
-        r.finish_deactivate_data_call(1);
+        r.finish_deactivate_data_call();
         assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![2, 3])]);
         // Free again.
         let (_, res) = r.setup_data_call(&profile(protocol::IP));
@@ -4752,6 +4723,196 @@ mod data_tests {
             wds::bind_mux_data_port_request(ep, 1, wds::client_type::TETHERED)
         );
         assert_eq!(d.link_ops(), vec![created("rmnet_ipa1", 1, &[V4])]);
+    }
+
+    /// Whether Start Network went to any WDS client.
+    fn start_network_sent(d: &DataSim) -> bool {
+        d.wds
+            .borrow()
+            .iter()
+            .any(|w| w.sent_ids().contains(&wds::msg::START_NETWORK))
+    }
+
+    /// Mobile data switched off while DPM and WDA run: the network isn't
+    /// started, and the mux id is free again.
+    #[test]
+    fn gate_closed_during_wda_sends_no_start_network() {
+        let (_m, d, mut r) = setup(true);
+        let props = d.props.clone();
+        *d.wda_hook.borrow_mut() = Some(Box::new(move || {
+            props.lock().unwrap().insert(GATE_PROP.into(), "0".into());
+        }));
+        let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+        assert_eq!((e, res.cause), (error::NONE, cause::DATA_SETTINGS_DISABLED));
+        assert!(!start_network_sent(&d));
+        assert!(d.link_ops().is_empty());
+        assert!(r.data_call_list().is_empty());
+        assert!(r.take_ending().is_empty());
+        *d.wda_hook.borrow_mut() = None;
+        d.set_prop(GATE_PROP, "1");
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(
+            (res.cause, res.ifname.as_str()),
+            (cause::NONE, "rmnet_data0")
+        );
+    }
+
+    /// The gate closed and opened again (a SIM change in between) during
+    /// the setup: the property says 1, but not for this setup.
+    #[test]
+    fn gate_epoch_change_stops_a_setup_before_start_network() {
+        let (_m, d, mut r) = setup(true);
+        let s = r
+            .begin_setup_data_call(&profile(protocol::IP))
+            .ok()
+            .unwrap();
+        r.data.close_gate();
+        d.set_prop(GATE_PROP, "0");
+        r.data.gate_open();
+        d.set_prop(GATE_PROP, "1");
+        let out = s.run();
+        assert!(!start_network_sent(&d));
+        let (_, res) = r.finish_setup_data_call(out);
+        assert_eq!(res.cause, cause::DATA_SETTINGS_DISABLED);
+    }
+
+    /// Gate 0 then 1 at once: the call taken down keeps its mux id until
+    /// its teardown has run, so a new call can't get the id and have its
+    /// link deleted by the old teardown.
+    #[test]
+    fn gate_toggled_quickly_does_not_reuse_the_mux_before_the_teardown() {
+        let (_m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IP));
+        let t0 = Instant::now();
+        d.set_prop(GATE_PROP, "0");
+        r.check_data_gate(t0);
+        d.set_prop(GATE_PROP, "1");
+        assert!(r.data_call_list().is_empty());
+        // Teardown not run yet.
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data1");
+        for t in r.take_ending() {
+            t.run();
+        }
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data0");
+    }
+
+    /// A setup undone because the gate closed meanwhile keeps its mux id
+    /// until the teardown ran, and a teardown that is dropped (a panic, an
+    /// early return) gives it back.
+    #[test]
+    fn mux_stays_reserved_for_every_teardown_and_is_released_by_the_guard() {
+        let (_m, d, mut r) = setup(true);
+        let s = r
+            .begin_setup_data_call(&profile(protocol::IP))
+            .ok()
+            .unwrap();
+        let out = s.run();
+        d.set_prop(GATE_PROP, "0");
+        let (_, res) = r.finish_setup_data_call(out);
+        assert_eq!(res.cause, cause::DATA_SETTINGS_DISABLED);
+        d.set_prop(GATE_PROP, "1");
+        assert_eq!(r.data.free_mux(), Some(2));
+        let ending = r.take_ending();
+        assert_eq!(r.data.free_mux(), Some(2));
+        drop(ending);
+        assert_eq!(r.data.free_mux(), Some(1));
+        // Run: free after it, and while it runs the id is reserved.
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.ifname, "rmnet_data0");
+        let t = r.begin_deactivate_data_call(1).ok().unwrap();
+        assert_eq!(r.data.free_mux(), Some(2));
+        t.run();
+        assert_eq!(r.data.free_mux(), Some(1));
+    }
+
+    #[test]
+    fn missing_dpm_service_goes_on_to_wda() {
+        let (_m, d, mut r) = setup(true);
+        d.dpm_absent.set(true);
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::NONE));
+        assert!(d.dpm_svc().sent_ids().is_empty());
+        assert_eq!(d.wda_svc().sent_ids().len(), 1);
+    }
+
+    /// A DPM service that is there but doesn't answer: no call, and the
+    /// next call asks again (its request could still complete later, so
+    /// WDA isn't tried behind it).
+    #[test]
+    fn dpm_timeout_fails_the_call() {
+        let (_m, d, mut r) = setup(true);
+        d.dpm_svc().hold(qmi::dpm::msg::OPEN_PORT);
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::ERROR_UNSPECIFIED));
+        assert!(d.wda_svc().sent_ids().is_empty());
+        assert!(d.wds.borrow().is_empty());
+        d.dpm_svc().release();
+        let (_, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!(res.cause, cause::NONE);
+    }
+
+    #[test]
+    fn ipv6_link_failure_keeps_the_ipv4_leg() {
+        for mtu_case in [false, true] {
+            let (_m, d, mut r) = setup(true);
+            if mtu_case {
+                // The link gets MTU 1192: IPv6 can't be on it.
+                *d.parent_mtu.lock().unwrap() = 1200;
+            } else {
+                *d.link_fail_v6.lock().unwrap() = true;
+            }
+            let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+            assert_eq!((e, res.cause), (error::NONE, cause::NONE));
+            assert_eq!(res.protocol, protocol::IP);
+            assert_eq!(res.addresses, vec![V4]);
+            // The IPv6 network is stopped; IPv4's is not.
+            assert_eq!(
+                d.wds_svc(1).last(wds::msg::STOP_NETWORK).1,
+                wds::stop_network_request(0x101)
+            );
+            assert!(!d.wds_svc(0).sent_ids().contains(&wds::msg::STOP_NETWORK));
+            assert_eq!(r.data_call_list(), vec![res]);
+            let ops = d.link_ops();
+            if mtu_case {
+                assert_eq!(
+                    ops.last(),
+                    Some(&LinkOp::RemoveAddress("rmnet_data0".into(), V6.into()))
+                );
+            } else {
+                assert_eq!(ops, vec![created("rmnet_ipa0", 1, &[V4])]);
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_only_with_an_unusable_link_fails() {
+        for mtu_case in [false, true] {
+            let (_m, d, mut r) = setup(true);
+            if mtu_case {
+                *d.parent_mtu.lock().unwrap() = 1200;
+            } else {
+                *d.link_fail_v6.lock().unwrap() = true;
+            }
+            let (e, res) = r.setup_data_call(&profile(protocol::IPV6));
+            assert_eq!((e, res.cause), (error::NONE, cause::ERROR_UNSPECIFIED));
+            assert!(r.data_call_list().is_empty());
+            assert_eq!(
+                d.wds_svc(0).last(wds::msg::STOP_NETWORK).1,
+                wds::stop_network_request(0x100)
+            );
+            if mtu_case {
+                assert_eq!(
+                    d.link_ops().last(),
+                    Some(&LinkOp::Delete("rmnet_data0".into()))
+                );
+            }
+        }
     }
 
     #[test]

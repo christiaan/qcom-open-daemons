@@ -33,7 +33,9 @@ use crate::rmnet::{LinkSpec, Links};
 use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
 use qmi::{dpm, wda, Transport};
 use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
+use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -79,6 +81,10 @@ pub const DEFAULT_DEV: &str = "rmnet_ipa0";
 /// asked for: the modem allows 1 packet, and rmnet's default is off.
 pub const DL_MAX_DATAGRAMS: u32 = 10;
 pub const DL_MAX_SIZE: u32 = 8192;
+
+/// The smallest MTU IPv6 works with (RFC 8200); the kernel turns IPv6 off on
+/// a link below it.
+pub const IPV6_MIN_MTU: u32 = 1280;
 
 /// Calls at once; mux ids 1..=MAX_CALLS, `rmnet_data{mux - 1}`.
 pub const MAX_CALLS: u8 = 8;
@@ -259,15 +265,59 @@ impl<T: Transport> Call<T> {
     }
 }
 
+/// Mux ids that must not be handed out: setups in flight and calls being
+/// torn down. A leaf lock: nothing else is taken while it is held.
+pub type Reserved = Arc<Mutex<Vec<u8>>>;
+
+/// A reservation of a mux id, released when dropped, so that a panic or an
+/// early return can't leak it. Counted: reserving the same id twice needs
+/// both guards dropped before it is free.
+pub struct MuxGuard {
+    reserved: Reserved,
+    mux: u8,
+}
+
+impl MuxGuard {
+    pub fn new(reserved: &Reserved, mux: u8) -> Self {
+        reserved.lock().unwrap_or_else(|e| e.into_inner()).push(mux);
+        MuxGuard {
+            reserved: reserved.clone(),
+            mux,
+        }
+    }
+}
+
+impl Drop for MuxGuard {
+    fn drop(&mut self) {
+        let mut r = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = r.iter().position(|&m| m == self.mux) {
+            r.remove(i);
+        }
+    }
+}
+
 /// Ends a call outside the radio's lock: Stop Network on each leg (unless
-/// the network already ended it), close the clients, delete the link.
+/// the network already ended it), close the clients, delete the link. The
+/// call's mux id stays reserved until the teardown has run (or is dropped),
+/// or a new call could take it and have its link deleted.
 pub struct Teardown<T: Transport> {
     pub platform: Platform<T>,
     pub call: Call<T>,
     pub stop: bool,
+    _mux: MuxGuard,
 }
 
 impl<T: Transport> Teardown<T> {
+    pub fn new(platform: Platform<T>, call: Call<T>, stop: bool, reserved: &Reserved) -> Self {
+        let _mux = MuxGuard::new(reserved, call.mux);
+        Teardown {
+            platform,
+            call,
+            stop,
+            _mux,
+        }
+    }
+
     pub fn run(self) {
         let cid = self.call.cid();
         for mut leg in self.call.legs {
@@ -297,6 +347,11 @@ pub struct DataSetup<T: Transport> {
     pub(crate) need_format: bool,
     pub(crate) generation: u64,
     pub(crate) gate_epoch: u64,
+    /// [`Data::gate_epoch`] as it is now, to see a closing of the gate
+    /// without the radio's lock.
+    pub(crate) epoch_now: Arc<AtomicU64>,
+    /// Keeps the mux id reserved while the setup runs.
+    pub(crate) guard: MuxGuard,
 }
 
 /// What [`DataSetup::run`] brought back.
@@ -308,6 +363,8 @@ pub struct SetupOutcome<T: Transport> {
     pub(crate) format_done: bool,
     pub(crate) profile: DataProfile,
     pub(crate) platform: Platform<T>,
+    /// Keeps the mux id reserved until the radio has dealt with the outcome.
+    pub(crate) _guard: MuxGuard,
     /// The connected legs and the link's MTU, or the `DataCallFailCause`.
     pub(crate) legs: Result<(Vec<Leg<T>>, u32), i32>,
 }
@@ -323,24 +380,33 @@ impl<T: Transport> DataSetup<T> {
             format_done: false,
             profile: self.profile.clone(),
             platform: self.platform.clone(),
+            _guard: MuxGuard::new(&self.guard.reserved, self.mux),
             legs: Err(cause::ERROR_UNSPECIFIED),
         };
         if self.need_port {
             // Without it the modem refuses the data format (QMI error 70).
             let d = lock(&self.platform).dpm();
-            let r = d.and_then(|mut d| d.open_port(&self.config.hardware_port(), TIMEOUT));
-            match r {
-                Ok(()) => {
-                    info!("DPM port open");
-                    out.port_done = true;
-                }
-                // The port may be open from before a restart of this
-                // service: the data format below tells.
-                Err(e @ qmi::Error::Qmi(_)) => warn!("DPM Open Port: {e}; going on"),
-                Err(e) => {
-                    warn!("DPM Open Port: {e}");
-                    return out;
-                }
+            match d {
+                // No DPM service (other firmware may not have one) or no
+                // connection to it: the data format below tells whether
+                // the port is usable, as with a refusal.
+                Err(e) => warn!("DPM service: {e}; going on"),
+                Ok(mut d) => match d.open_port(&self.config.hardware_port(), TIMEOUT) {
+                    Ok(()) => {
+                        info!("DPM port open");
+                        out.port_done = true;
+                    }
+                    // The port may be open from before a restart of this
+                    // service: the data format below tells.
+                    Err(e @ qmi::Error::Qmi(_)) => warn!("DPM Open Port: {e}; going on"),
+                    // A present service that doesn't answer: its request
+                    // may still be in flight and complete after the data
+                    // format, so don't go on; the next call tries again.
+                    Err(e) => {
+                        warn!("DPM Open Port: {e}");
+                        return out;
+                    }
+                },
             }
         }
         if self.need_format {
@@ -380,20 +446,16 @@ impl<T: Transport> DataSetup<T> {
             return out;
         }
         let name = ifname(self.mux);
-        let modem_mtu = |l: &Leg<T>| l.settings.mtu.filter(|&m| m > 0);
-        let spec = LinkSpec {
-            name: name.clone(),
-            parent: self.config.dev.clone(),
-            mux_id: self.mux,
-            // The families' largest; each route has its own (the result).
-            mtu: legs
-                .iter()
-                .map(modem_mtu)
-                .collect::<Option<Vec<_>>>()
-                .and_then(|m| m.into_iter().max()),
-            addresses: legs.iter().filter_map(Leg::address).collect(),
-        };
-        let created = lock(&self.platform).links().create(&spec);
+        let (mut spec, mut created) = self.create_link(&name, &legs);
+        // IPv6 on the link can fail where IPv4 works (an MTU below 1280
+        // turns IPv6 off on the link): then the call goes on with IPv4.
+        let has = |legs: &[Leg<T>], f: u8| legs.iter().any(|l| l.family == f);
+        let dual = has(&legs, wds::ip_family::IPV4) && has(&legs, wds::ip_family::IPV6);
+        if let (Err(e), true) = (&created, dual) {
+            warn!("{name}: not configured ({e}); going on with IPv4 only");
+            self.stop_family(&mut legs, wds::ip_family::IPV6);
+            (spec, created) = self.create_link(&name, &legs);
+        }
         let mtu = match created {
             Ok(mtu) => mtu,
             Err(e) => {
@@ -407,9 +469,76 @@ impl<T: Transport> DataSetup<T> {
                 return out;
             }
         };
+        if mtu < IPV6_MIN_MTU && has(&legs, wds::ip_family::IPV6) {
+            if has(&legs, wds::ip_family::IPV4) {
+                warn!("{name}: MTU {mtu} is too small for IPv6; going on with IPv4 only");
+                let v6: Vec<_> = legs
+                    .iter()
+                    .filter(|l| l.family == wds::ip_family::IPV6)
+                    .filter_map(Leg::address)
+                    .collect();
+                for (a, len) in v6 {
+                    let r = lock(&self.platform).links().remove_address(&name, a, len);
+                    if let Err(e) = r {
+                        warn!("removing an address from {name}: {e}");
+                    }
+                }
+                self.stop_family(&mut legs, wds::ip_family::IPV6);
+                spec.addresses = legs.iter().filter_map(Leg::address).collect();
+            } else {
+                warn!("{name}: MTU {mtu} is too small for IPv6");
+                if let Err(e) = lock(&self.platform).links().delete(&name) {
+                    warn!("deleting {name}: {e}");
+                }
+                for mut l in legs {
+                    let _ = l.wds.stop_network(l.handle, TIMEOUT);
+                }
+                return out;
+            }
+        }
         info!("{name}: {} address(es), MTU {mtu}", spec.addresses.len());
         out.legs = Ok((legs, mtu));
         out
+    }
+
+    /// Creates the link for `legs`; also the spec it was made with.
+    fn create_link(&self, name: &str, legs: &[Leg<T>]) -> (LinkSpec, io::Result<u32>) {
+        let modem_mtu = |l: &Leg<T>| l.settings.mtu.filter(|&m| m > 0);
+        let spec = LinkSpec {
+            name: name.to_string(),
+            parent: self.config.dev.clone(),
+            mux_id: self.mux,
+            // The families' largest; each route has its own (the result).
+            mtu: legs
+                .iter()
+                .map(modem_mtu)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|m| m.into_iter().max()),
+            addresses: legs.iter().filter_map(Leg::address).collect(),
+        };
+        let created = lock(&self.platform).links().create(&spec);
+        (spec, created)
+    }
+
+    /// Stops and drops the legs of `family`.
+    fn stop_family(&self, legs: &mut Vec<Leg<T>>, family: u8) {
+        for mut l in std::mem::take(legs) {
+            if l.family == family {
+                if let Err(e) = l.wds.stop_network(l.handle, TIMEOUT) {
+                    warn!("data mux {} IPv{family}: WDS Stop Network: {e}", self.mux);
+                }
+            } else {
+                legs.push(l);
+            }
+        }
+    }
+
+    /// Whether the gate is still open: the property is `1` and
+    /// [`Data::close_gate`] hasn't run since the setup began. Takes only
+    /// the platform's lock (the radio's comes first when both are held).
+    fn gate_still_open(&self) -> bool {
+        self.epoch_now.load(Ordering::SeqCst) == self.gate_epoch
+            && lock(&self.platform).prop(GATE_PROP).as_deref() == Some("1")
     }
 
     /// Starts one family's call on a new WDS client.
@@ -439,6 +568,16 @@ impl<T: Transport> DataSetup<T> {
             password: self.profile.password.expose(),
             ip_family: Some(family),
         };
+        // Mobile data may have been switched off during the steps before
+        // (DPM, WDA, the other family, the requests above): a connection
+        // that comes up now costs money.
+        if !self.gate_still_open() {
+            info!(
+                "data mux {} IPv{family}: mobile data closed; not starting the network",
+                self.mux
+            );
+            return Err(cause::DATA_SETTINGS_DISABLED);
+        }
         let handle = match w.start_network(&req, START_TIMEOUT) {
             Ok(StartResult::Connected { handle }) => handle,
             Ok(StartResult::Failed { error, end }) => {
@@ -476,8 +615,9 @@ impl<T: Transport> DataSetup<T> {
 pub struct Data<T: Transport> {
     pub platform: Option<Platform<T>>,
     pub calls: Vec<Call<T>>,
-    /// Mux ids of setups in flight.
-    pub reserved: Vec<u8>,
+    /// Mux ids of setups in flight and of calls being torn down, as
+    /// [`MuxGuard`]s hold them.
+    pub reserved: Reserved,
     /// DPM Open Port done since the modem's services appeared.
     pub port_open: bool,
     /// WDA Set Data Format done since the modem's services appeared.
@@ -494,7 +634,7 @@ pub struct Data<T: Transport> {
     /// Closed whatever the property says, until it is seen off.
     pub gate_latched: bool,
     /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
-    pub gate_epoch: u64,
+    pub gate_epoch: Arc<AtomicU64>,
     /// When to look at the gate next; `None`: at once.
     pub gate_next: Option<Instant>,
     /// Calls taken out of `calls` whose teardown has yet to run, without
@@ -507,7 +647,7 @@ impl<T: Transport> Default for Data<T> {
         Data {
             platform: None,
             calls: Vec::new(),
-            reserved: Vec::new(),
+            reserved: Reserved::default(),
             port_open: false,
             format_set: false,
             generation: 0,
@@ -516,7 +656,7 @@ impl<T: Transport> Default for Data<T> {
             allowed: true,
             gate_logged: false,
             gate_latched: false,
-            gate_epoch: 0,
+            gate_epoch: Arc::new(AtomicU64::new(0)),
             gate_next: None,
             ending: Vec::new(),
         }
@@ -526,8 +666,18 @@ impl<T: Transport> Default for Data<T> {
 impl<T: Transport> Data<T> {
     /// The lowest mux id neither in use nor reserved.
     pub fn free_mux(&self) -> Option<u8> {
-        (1..=MAX_CALLS)
-            .find(|m| !self.reserved.contains(m) && !self.calls.iter().any(|c| c.mux == *m))
+        let reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        (1..=MAX_CALLS).find(|m| !reserved.contains(m) && !self.calls.iter().any(|c| c.mux == *m))
+    }
+
+    /// [`Data::close_gate`]'s count.
+    pub fn epoch(&self) -> u64 {
+        self.gate_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Ends `call` by a [`Teardown`] that keeps its mux id reserved.
+    pub fn teardown(&self, platform: Platform<T>, call: Call<T>, stop: bool) -> Teardown<T> {
+        Teardown::new(platform, call, stop, &self.reserved)
     }
 
     pub fn config(&self) -> Option<DataConfig> {
@@ -548,7 +698,7 @@ impl<T: Transport> Data<T> {
     /// was meant for the SIM that was in then.
     pub fn close_gate(&mut self) {
         self.gate_latched = self.gate_set();
-        self.gate_epoch += 1;
+        self.gate_epoch.fetch_add(1, Ordering::SeqCst);
         self.gate_next = None;
         self.gate_logged = false;
     }

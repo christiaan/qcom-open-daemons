@@ -104,7 +104,7 @@ impl<C: Callbacks + Send> Shared<C> {
         match self.with(|r| r.begin_deactivate_data_call(cid)) {
             Ok(t) => {
                 t.run();
-                self.with(|r| r.finish_deactivate_data_call(cid));
+                self.with(|r| r.finish_deactivate_data_call());
                 crate::radio::error::NONE
             }
             Err(e) => e,
