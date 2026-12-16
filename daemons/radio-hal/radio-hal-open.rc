@@ -2,7 +2,7 @@
 # QRTR. QRTR sockets are open to any user (SELinux class qipcrtr_socket);
 # NET_ADMIN is for the rmnet_data* links of mobile data (rtnetlink
 # RTM_NEWLINK/RTM_DELLINK), which stays off unless
-# persist.vendor.radio.open.data is 1 (doha_android#229).
+# vendor.radio.open.data is 1 (doha_android#229).
 service vendor.radio-hal-open /vendor/bin/hw/radio-hal-open
     class hal
     user radio

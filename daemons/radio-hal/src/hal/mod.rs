@@ -220,7 +220,7 @@ service!(
 service!(
     /// `IRadioData/slot1`: data calls over WDS and rmnet
     /// (`crate::data`). `setupDataCall` fails unless the safety property
-    /// `persist.vendor.radio.open.data` is 1.
+    /// `vendor.radio.open.data` is 1.
     RadioData,
     dyn data::IRadioDataResponse::IRadioDataResponse
 );

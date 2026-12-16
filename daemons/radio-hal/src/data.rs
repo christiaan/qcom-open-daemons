@@ -19,6 +19,11 @@
 //! QMI or netlink request. Default off. Mobile data is only allowed
 //! on the test phone with a data SIM in (doha_android#229): set the
 //! property by hand for such a test and clear it after.
+//! The property isn't persistent, so a reboot closes the gate. A SIM that
+//! is removed or inserted (a modem restart counts) closes it too, whatever
+//! the property says, until the property has been seen off and is set
+//! again; so does a start of this service with the property already set.
+//! Calls that are up when the gate closes are ended ([`GATE_POLL`]).
 //!
 //! Privacy: APN user names and passwords are never logged (ril-core keeps
 //! them [`qmi::Sensitive`]); IP addresses go to the debug log only.
@@ -28,11 +33,17 @@ use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
 use qmi::{wda, Transport};
 use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `1` lets `setupDataCall` start calls; anything else (the default,
 /// unset) refuses them.
-pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
+/// Deliberately not a `persist.` property: permission for one SIM must not
+/// outlive the boot (the former `persist.vendor.radio.open.data` is not
+/// read).
+pub const GATE_PROP: &str = "vendor.radio.open.data";
+/// How often the gate is looked at while a call is up, or while the
+/// property has yet to be seen off after a SIM change.
+pub const GATE_POLL: Duration = Duration::from_secs(2);
 /// The modem's data endpoint for Bind Mux Data Port and WDA Set Data
 /// Format: `<type>,<interface>` (libqmi `QmiDataEndpointType`; 4 is
 /// EMBEDDED).
@@ -212,12 +223,14 @@ pub struct DataSetup<T: Transport> {
     pub(crate) profile: DataProfile,
     pub(crate) need_format: bool,
     pub(crate) generation: u64,
+    pub(crate) gate_epoch: u64,
 }
 
 /// What [`DataSetup::run`] brought back.
 pub struct SetupOutcome<T: Transport> {
     pub(crate) mux: u8,
     pub(crate) generation: u64,
+    pub(crate) gate_epoch: u64,
     pub(crate) format_done: bool,
     pub(crate) profile: DataProfile,
     pub(crate) platform: Platform<T>,
@@ -231,6 +244,7 @@ impl<T: Transport> DataSetup<T> {
         let mut out = SetupOutcome {
             mux: self.mux,
             generation: self.generation,
+            gate_epoch: self.gate_epoch,
             format_done: false,
             profile: self.profile.clone(),
             platform: self.platform.clone(),
@@ -238,9 +252,10 @@ impl<T: Transport> DataSetup<T> {
         };
         if self.need_format {
             let fmt = self.config.data_format();
-            let r = lock(&self.platform)
-                .wda()
-                .and_then(|mut w| w.set_data_format(&fmt, TIMEOUT));
+            // The platform isn't locked during the request: the gate check
+            // needs it, under the radio's lock.
+            let w = lock(&self.platform).wda();
+            let r = w.and_then(|mut w| w.set_data_format(&fmt, TIMEOUT));
             match r {
                 Ok(r) => {
                     info!("WDA data format: {r:?}");
@@ -361,6 +376,15 @@ pub struct Data<T: Transport> {
     pub allowed: bool,
     /// The gate's refusal was logged (once until data is allowed again).
     pub gate_logged: bool,
+    /// Closed whatever the property says, until it is seen off.
+    pub gate_latched: bool,
+    /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
+    pub gate_epoch: u64,
+    /// When to look at the gate next; `None`: at once.
+    pub gate_next: Option<Instant>,
+    /// Calls taken out of `calls` whose teardown has yet to run, without
+    /// the radio's lock.
+    pub ending: Vec<Teardown<T>>,
 }
 
 impl<T: Transport> Default for Data<T> {
@@ -375,6 +399,10 @@ impl<T: Transport> Default for Data<T> {
             attach_apn: None,
             allowed: true,
             gate_logged: false,
+            gate_latched: false,
+            gate_epoch: 0,
+            gate_next: None,
+            ending: Vec::new(),
         }
     }
 }
@@ -390,8 +418,27 @@ impl<T: Transport> Data<T> {
         self.platform.as_ref().map(|p| DataConfig::read(&**lock(p)))
     }
 
+    /// Whether calls are allowed now: [`GATE_PROP`] is `1`, and was set
+    /// since the gate was last closed. Seeing it off ends the latch.
+    pub fn gate_open(&mut self) -> bool {
+        let set = self.gate_set();
+        if !set {
+            self.gate_latched = false;
+        }
+        set && !self.gate_latched
+    }
+
+    /// Closes the gate until the property is set anew: a value set before
+    /// was meant for the SIM that was in then.
+    pub fn close_gate(&mut self) {
+        self.gate_latched = self.gate_set();
+        self.gate_epoch += 1;
+        self.gate_next = None;
+        self.gate_logged = false;
+    }
+
     /// Whether [`GATE_PROP`] is `1`.
-    pub fn gate_open(&self) -> bool {
+    fn gate_set(&self) -> bool {
         self.platform
             .as_ref()
             .is_some_and(|p| lock(p).prop(GATE_PROP).as_deref() == Some("1"))

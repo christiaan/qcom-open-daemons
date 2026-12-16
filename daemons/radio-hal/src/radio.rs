@@ -471,6 +471,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// [`dat::GATE_PROP`]). Without a platform every setup is refused.
     pub fn set_data_platform(&mut self, p: Box<dyn DataPlatform<T>>) {
         self.data.platform = Some(Arc::new(Mutex::new(p)));
+        // A property left from before this service (re)started was set for
+        // a SIM that may have been swapped meanwhile.
+        self.data.close_gate();
     }
 
     /// The model the getters answer from.
@@ -690,6 +693,15 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
+    /// A card is in. Two cards never follow each other without this going
+    /// false in between (ril-core's card generation counts its changes to
+    /// true).
+    fn card_seen(&self) -> bool {
+        self.state
+            .card_status()
+            .is_some_and(|c| c.card_state == card::STATE_PRESENT)
+    }
+
     /// The subscription (GW) application is ready.
     fn subscription_ready(&self) -> bool {
         let Some(cs) = self.state.card_status() else {
@@ -760,7 +772,20 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 }
                 _ => {}
             }
-            for n in self.state.apply(ev) {
+            let had_card = self.card_seen();
+            let notes = self.state.apply(ev);
+            if self.card_seen() != had_card {
+                // Permission for mobile data is for the SIM that was in.
+                self.data.close_gate();
+                if self.data.gate_latched {
+                    info!(
+                        "SIM removed or inserted: mobile data closed until {} is set to 0, \
+                         then 1",
+                        dat::GATE_PROP
+                    );
+                }
+            }
+            for n in notes {
                 self.dispatch(&n);
                 match n {
                     Notification::RadioStateChanged(RadioState::On) => {
@@ -2101,21 +2126,26 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let Some(platform) = self.data.platform.clone() else {
             return refuse(error::REQUEST_NOT_SUPPORTED, cause::ERROR_UNSPECIFIED);
         };
+        if self.clients.is_none() {
+            return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
+        }
         if !self.data.gate_open() {
             if !self.data.gate_logged {
                 info!(
-                    "setupDataCall refused: {} is not 1 (mobile data is off unless the owner \
+                    "setupDataCall refused: {} is {} (mobile data is off unless the owner \
                      turns it on, with a data SIM only, doha_android#229)",
-                    dat::GATE_PROP
+                    dat::GATE_PROP,
+                    if self.data.gate_latched {
+                        "1 from before a SIM change or restart; set it to 0, then 1"
+                    } else {
+                        "not 1"
+                    }
                 );
                 self.data.gate_logged = true;
             }
             return refuse(error::REQUEST_NOT_SUPPORTED, cause::DATA_SETTINGS_DISABLED);
         }
         self.data.gate_logged = false;
-        if self.clients.is_none() {
-            return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
-        }
         let roaming =
             self.state.data_registration().reg_state == ril_core::aidl::RegState::RegRoaming;
         let plan = match rdata::plan(profile, roaming) {
@@ -2139,11 +2169,14 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             profile: profile.clone(),
             need_format: !self.data.format_set,
             generation: self.data.generation,
+            gate_epoch: self.data.gate_epoch,
         })
     }
 
     /// `setupDataCall` step 3, under the radio's lock: keeps the call, or
-    /// gives the failure. A setup that spanned a modem restart is undone.
+    /// gives the failure. A setup that spanned a modem restart or a
+    /// closing of the gate is undone (the latter by the caller, with
+    /// [`Radio::take_ending`]).
     pub fn finish_setup_data_call(&mut self, out: SetupOutcome<T>) -> (i32, DataCallResult) {
         self.data.reserved.retain(|&m| m != out.mux);
         let legs = match out.legs {
@@ -2172,6 +2205,21 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
         if out.format_done {
             self.data.format_set = true;
+        }
+        if out.gate_epoch != self.data.gate_epoch || !self.data.gate_open() {
+            warn!(
+                "mobile data was closed during the setup of {}; ending it",
+                call.ifname
+            );
+            self.data.ending.push(Teardown {
+                platform: out.platform,
+                call,
+                stop: true,
+            });
+            return (
+                error::REQUEST_NOT_SUPPORTED,
+                DataCallResult::failure(cause::DATA_SETTINGS_DISABLED),
+            );
         }
         // A disconnect that came during the setup: no call to hand out if
         // it took every family, else what is left of it.
@@ -2207,10 +2255,63 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         match self.begin_setup_data_call(profile) {
             Ok(s) => {
                 let out = s.run();
-                self.finish_setup_data_call(out)
+                let r = self.finish_setup_data_call(out);
+                for t in self.take_ending() {
+                    t.run();
+                }
+                r
             }
             Err(r) => refused(r),
         }
+    }
+
+    /// When the service loop must call [`Radio::check_data_gate`] next
+    /// (`now` if at once): while a call is up, and after a SIM change until
+    /// the property was seen off. `None`: no need.
+    pub fn data_gate_due(&self, now: Instant) -> Option<Instant> {
+        (!self.data.calls.is_empty() || self.data.gate_latched)
+            .then(|| self.data.gate_next.unwrap_or(now))
+    }
+
+    /// If due at `now`: looks at the gate, and takes every call down if it
+    /// is closed. Android is told at once; the caller runs the teardowns
+    /// of [`Radio::take_ending`] without the radio's lock.
+    pub fn check_data_gate(&mut self, now: Instant) {
+        if self.data_gate_due(now).is_none_or(|at| at > now) {
+            return;
+        }
+        self.data.gate_next = Some(now + dat::GATE_POLL);
+        if self.data.gate_open() || self.data.calls.is_empty() {
+            return;
+        }
+        let platform = self.data.platform.clone().expect("calls need a platform");
+        warn!(
+            "mobile data closed with {} call(s) up: ending them",
+            self.data.calls.len()
+        );
+        for call in self.data.calls.drain(..) {
+            self.data.ending.push(Teardown {
+                platform: platform.clone(),
+                call,
+                stop: true,
+            });
+        }
+        self.cb.data_call_list_changed(&[]);
+    }
+
+    /// The calls to end now: run each [`Teardown`] without the lock.
+    pub fn take_ending(&mut self) -> Vec<Teardown<T>> {
+        std::mem::take(&mut self.data.ending)
+    }
+
+    /// Changes whenever the service loop has to look again at what it
+    /// waits for: the data sockets, or the time of the gate check.
+    pub fn data_watch(&self) -> (usize, bool, u64) {
+        (
+            self.data.calls.iter().map(|c| c.legs.len()).sum(),
+            self.data.gate_latched,
+            self.data.gate_epoch,
+        )
     }
 
     /// `deactivateDataCall` step 1: takes the call out of the list; run
@@ -3955,12 +4056,168 @@ mod data_tests {
             ok(&card_status_tlv(Some(USIM_READY))),
         );
         let d = DataSim::new(settings());
+        let mut r = m.radio();
+        r.set_data_platform(d.platform());
         if open {
             d.set_prop(GATE_PROP, "1");
         }
+        (m, d, r)
+    }
+
+    /// The service loop's gate check at `now`, with its teardowns.
+    fn check_gate(r: &mut Radio<MockT, Recorder>, now: Instant) {
+        r.check_data_gate(now);
+        for t in r.take_ending() {
+            t.run();
+        }
+    }
+
+    fn set_up_is_refused(r: &mut Radio<MockT, Recorder>) -> bool {
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        e == error::REQUEST_NOT_SUPPORTED && res.cause == cause::DATA_SETTINGS_DISABLED
+    }
+
+    #[test]
+    fn old_persistent_property_is_ignored() {
+        assert_eq!(GATE_PROP, "vendor.radio.open.data");
+        let (_m, d, mut r) = setup(false);
+        d.set_prop("persist.vendor.radio.open.data", "1");
+        assert!(set_up_is_refused(&mut r));
+        assert!(d.wds.borrow().is_empty());
+    }
+
+    /// The service started with the property already set (a crash restart).
+    #[test]
+    fn gate_set_before_the_start_is_closed() {
+        let (m, d, _) = setup(true);
         let mut r = m.radio();
         r.set_data_platform(d.platform());
-        (m, d, r)
+        assert!(set_up_is_refused(&mut r));
+        d.set_prop(GATE_PROP, "0");
+        assert!(set_up_is_refused(&mut r));
+        d.set_prop(GATE_PROP, "1");
+        assert!(!set_up_is_refused(&mut r));
+    }
+
+    #[test]
+    fn clearing_the_gate_ends_calls() {
+        let (_m, d, mut r) = setup(true);
+        let t0 = Instant::now();
+        assert!(r.data_gate_due(t0).is_none(), "no polling without a call");
+        r.setup_data_call(&profile(protocol::IPV4V6));
+        assert_eq!(r.data_gate_due(t0), Some(t0));
+        r.callbacks().clear();
+        check_gate(&mut r, t0);
+        assert_eq!(r.data_call_list().len(), 1);
+        assert_eq!(r.data_gate_due(t0), Some(t0 + crate::data::GATE_POLL));
+
+        d.set_prop(GATE_PROP, "0");
+        // Not due yet, then due.
+        check_gate(&mut r, t0 + Duration::from_millis(1));
+        assert_eq!(r.data_call_list().len(), 1);
+        check_gate(&mut r, t0 + crate::data::GATE_POLL);
+        assert!(r.data_call_list().is_empty());
+        assert_eq!(r.callbacks().log(), vec![Cb::DataCalls(vec![])]);
+        for n in 0..2 {
+            assert_eq!(
+                d.wds_svc(n).last(wds::msg::STOP_NETWORK).1,
+                wds::stop_network_request(0x100 + n as u32)
+            );
+        }
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        assert!(r.data_gate_due(t0).is_none());
+        assert!(set_up_is_refused(&mut r));
+        // Set again for the same SIM: open.
+        d.set_prop(GATE_PROP, "1");
+        assert!(!set_up_is_refused(&mut r));
+    }
+
+    #[test]
+    fn sim_change_closes_the_gate() {
+        let (m, d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IP));
+        let card = |r: &mut Radio<MockT, Recorder>, app| {
+            m.uim.indicate(uim::msg::CARD_STATUS, &card_status_tlv(app));
+            r.process(Svc::Uim);
+        };
+        let mut now = Instant::now();
+        // The same card reporting again changes nothing.
+        card(&mut r, Some(USIM_PIN));
+        check_gate(&mut r, now);
+        assert_eq!(r.data_call_list().len(), 1);
+
+        // Removed: the call ends at the next check, due at once.
+        card(&mut r, None);
+        assert_eq!(r.data_gate_due(now), Some(now));
+        check_gate(&mut r, now);
+        assert!(r.data_call_list().is_empty());
+        assert!(d.wds_svc(0).sent_ids().contains(&wds::msg::STOP_NETWORK));
+
+        // Another card, the property still 1: closed, however often asked.
+        card(&mut r, Some(USIM_READY));
+        assert!(set_up_is_refused(&mut r));
+        now += Duration::from_secs(5);
+        check_gate(&mut r, now);
+        assert!(set_up_is_refused(&mut r));
+        assert_eq!(d.wds.borrow().len(), 1);
+
+        // Off long enough for the poll to see it, then on.
+        d.set_prop(GATE_PROP, "0");
+        now += crate::data::GATE_POLL;
+        check_gate(&mut r, now);
+        assert!(r.data_gate_due(now).is_none());
+        d.set_prop(GATE_PROP, "1");
+        assert!(!set_up_is_refused(&mut r));
+
+        // Set while no card is in: not permission for the next one.
+        d.set_prop(GATE_PROP, "0");
+        card(&mut r, None);
+        d.set_prop(GATE_PROP, "1");
+        card(&mut r, Some(USIM_READY));
+        assert!(set_up_is_refused(&mut r));
+    }
+
+    #[test]
+    fn gate_closed_during_setup_undoes_it() {
+        let (m, d, mut r) = setup(true);
+        for swap in [false, true] {
+            let s = r
+                .begin_setup_data_call(&profile(protocol::IP))
+                .ok()
+                .unwrap();
+            let out = s.run();
+            if swap {
+                // Even if the gate was opened again for the new card.
+                for app in [None, Some(USIM_READY)] {
+                    m.uim.indicate(uim::msg::CARD_STATUS, &card_status_tlv(app));
+                    r.process(Svc::Uim);
+                }
+                d.set_prop(GATE_PROP, "0");
+                check_gate(&mut r, Instant::now());
+                d.set_prop(GATE_PROP, "1");
+            } else {
+                d.set_prop(GATE_PROP, "0");
+            }
+            let (e, res) = r.finish_setup_data_call(out);
+            assert_eq!(
+                (e, res.cause),
+                (error::REQUEST_NOT_SUPPORTED, cause::DATA_SETTINGS_DISABLED)
+            );
+            assert!(r.data_call_list().is_empty());
+            let ending = r.take_ending();
+            assert_eq!(ending.len(), 1);
+            ending.into_iter().for_each(|t| t.run());
+            let w = d.wds.borrow().last().cloned().unwrap();
+            assert!(w.sent_ids().contains(&wds::msg::STOP_NETWORK));
+            assert_eq!(
+                d.link_ops().last(),
+                Some(&LinkOp::Delete("rmnet_data0".into()))
+            );
+            d.set_prop(GATE_PROP, "1");
+        }
     }
 
     #[test]
@@ -4233,8 +4490,14 @@ mod data_tests {
         // Not attached: refused.
         let (e, _) = r.setup_data_call(&profile(protocol::IP));
         assert_eq!(e, error::RADIO_NOT_AVAILABLE);
-        // Back: the data format is set again.
+        // Back, but the card may be another one: the gate is closed until
+        // the property is set anew.
         r.attach(m.clients());
+        assert!(set_up_is_refused(&mut r));
+        d.set_prop(GATE_PROP, "0");
+        check_gate(&mut r, Instant::now());
+        d.set_prop(GATE_PROP, "1");
+        // The data format is set again.
         let (e, _) = r.setup_data_call(&profile(protocol::IP));
         assert_eq!(e, error::NONE);
         assert_eq!(d.wda_svc().sent_ids().len(), 2);

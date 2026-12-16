@@ -48,11 +48,13 @@ impl<C: Callbacks + Send> Shared<C> {
     }
 
     /// Runs `f` on the radio (blocking QMI requests included). Wakes the
-    /// modem thread if a request found the modem gone.
+    /// modem thread if a request found the modem gone, or changed the data
+    /// calls or the data gate, which the thread's poll depends on.
     pub fn with<R>(&self, f: impl FnOnce(&mut Radio<qrtr::Socket, C>) -> R) -> R {
         let mut r = self.lock();
+        let before = r.data_watch();
         let v = f(&mut r);
-        if r.is_gone() {
+        if r.is_gone() || r.data_watch() != before {
             self.wake();
         }
         v
@@ -79,7 +81,12 @@ impl<C: Callbacks + Send> Shared<C> {
             Err(r) => return crate::radio::refused(r),
         };
         let out = s.run();
-        self.with(|r| r.finish_setup_data_call(out))
+        let (r, ending) = self.with(|r| (r.finish_setup_data_call(out), r.take_ending()));
+        // Undone because the gate closed meanwhile.
+        for t in ending {
+            t.run();
+        }
+        r
     }
 
     /// `deactivateDataCall`: Stop Network and the link removal run
@@ -145,13 +152,18 @@ impl<C: Callbacks + Send> Shared<C> {
                     revents: 0,
                 })
                 .collect();
-            // Wake for a pending radio power retry, else wait for input.
+            // Wake for a pending radio power retry or a look at the data
+            // gate, else wait for input.
             let timeout = {
                 let r = self.lock();
-                [r.power_retry_due(), r.mode_poll_due()]
-                    .into_iter()
-                    .flatten()
-                    .min()
+                [
+                    r.power_retry_due(),
+                    r.mode_poll_due(),
+                    r.data_gate_due(Instant::now()),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
             }
             .map_or(-1, |due| {
                 let ms = due.saturating_duration_since(Instant::now()).as_millis();
@@ -179,7 +191,7 @@ impl<C: Callbacks + Send> Shared<C> {
                 .filter(|(_, p)| p.revents != 0)
                 .map(|(&(s, _), _)| s)
                 .collect();
-            let gone = {
+            let (gone, ending) = {
                 let mut r = self.lock();
                 for s in ready {
                     r.process(s);
@@ -189,8 +201,12 @@ impl<C: Callbacks + Send> Shared<C> {
                 }
                 r.retry_power(Instant::now());
                 r.poll_mode(Instant::now());
-                r.is_gone()
+                r.check_data_gate(Instant::now());
+                (r.is_gone(), r.take_ending())
             };
+            for t in ending {
+                t.run();
+            }
             if gone {
                 return;
             }

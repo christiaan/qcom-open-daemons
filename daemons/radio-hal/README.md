@@ -16,7 +16,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 | `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
 | `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
 | `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
-| `IRadioData/slot1` | `setupDataCall`, `deactivateDataCall`, `getDataCallList`, `dataCallListChanged` over WDS and rmnet links (#229, see "Mobile data"). **Off unless `persist.vendor.radio.open.data` is `1`**: otherwise `setupDataCall` answers `REQUEST_NOT_SUPPORTED`. `setDataProfile`, `setInitialAttachApn` (kept, not written to the modem), `setDataAllowed`: `NONE`. Throttling, keepalive, PDU session ids, slicing, handover: `REQUEST_NOT_SUPPORTED`. |
+| `IRadioData/slot1` | `setupDataCall`, `deactivateDataCall`, `getDataCallList`, `dataCallListChanged` over WDS and rmnet links (#229, see "Mobile data"). **Off unless `vendor.radio.open.data` is `1`**: otherwise `setupDataCall` answers `REQUEST_NOT_SUPPORTED`. `setDataProfile`, `setInitialAttachApn` (kept, not written to the modem), `setDataAllowed`: `NONE`. Throttling, keepalive, PDU session ids, slicing, handover: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioVoice/slot1` | CS calls over QMI Voice (doha_android#267): `dial` (CLIR as `#31#`/`*31#` prefix), `acceptCall`, `rejectCall`, `hangup` (`gsmIndex` is the modem's call id), `hangupWaitingOrBackground` (how Android rejects a ringing call), `hangupForegroundResumeBackground` (radio off during a call; a held call isn't resumed), `getCurrentCalls`, `sendDtmf`/`startDtmf`/`stopDtmf`/`sendBurstDtmf`; `callStateChanged` from the All Call Status indication. No `emergencyDial`, conference, hold/switch, call waiting or forwarding, USSD (all `REQUEST_NOT_SUPPORTED`); `getLastCallFailCause` (Android then assumes normal clearing) and `setMute` (its result is ignored; muting is the audio HAL's) unsupported too. Host-tested against a mock modem only: not run on the phone, and call audio is a separate ticket (#240). |
 
@@ -75,14 +75,32 @@ networks deliver SMS outside IMS at all.
 ## Mobile data (#229)
 
 **Safety gate.** `setupDataCall` does nothing unless the property
-`persist.vendor.radio.open.data` is `1` (default: unset). Without it the
+`vendor.radio.open.data` is `1` (default: unset). Without it the
 answer is `REQUEST_NOT_SUPPORTED` (cause `DATA_SETTINGS_DISABLED`)
 before any QMI or netlink request, logged once per refusal streak, so a
 boot with any SIM in can't open a PDN. Mobile data on
 the test phone is allowed **only with a SIM that has a data plan**
 (doha_android#229): set the property by hand for such a test
-(`setprop persist.vendor.radio.open.data 1`), turn data off and clear it
-afterwards. The ticket text names `persist.doha.ril.data`; a vendor
+(`setprop vendor.radio.open.data 1`, as root), turn data off and clear it
+afterwards. The gate closes by itself, so that the permission can't reach
+another SIM:
+
+- at a reboot: the property isn't persistent (the earlier
+  `persist.vendor.radio.open.data` is no longer read);
+- when the SIM is removed or inserted, when the modem restarts (the card
+  may have changed) and when this service restarts. The property may still
+  say `1` then, but it no longer counts: set it to `0`, wait 3 seconds (the
+  HAL looks every 2), then set it to `1`. Too short a `0` goes unseen and
+  leaves the gate closed. The same holds for a `1` set with no SIM in.
+
+Calls that are up when the gate closes are ended (Stop Network, link
+deleted, `dataCallListChanged`): at once after a SIM change, within about
+2 seconds after the property is cleared; a modem that doesn't answer Stop
+Network adds up to 5 seconds per IP family. A setup under way is undone
+when it finishes and answers `REQUEST_NOT_SUPPORTED`; until then its link
+isn't handed to Android.
+
+ The ticket text names `persist.doha.ril.data`; a vendor
 process may only use `vendor.`-prefixed properties, hence the name.
 
 Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
@@ -117,11 +135,12 @@ a call missing from the list is a PDN the network ended). A modem
 restart drops every call the same way. Start Network and Stop Network
 run without the radio's lock, like SMS sends.
 
-Properties (read at each `setupDataCall`):
+Properties (read at each `setupDataCall`; the first also every 2 s while
+a call is up):
 
 | Property | Default | |
 |---|---|---|
-| `persist.vendor.radio.open.data` | unset (off) | `1` allows calls |
+| `vendor.radio.open.data` | unset (off) | `1` allows calls until a reboot or SIM change |
 | `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for Bind Mux Data Port and WDA (4 = EMBEDDED). **Unverified on mainline**: `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121) |
 | `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
 
