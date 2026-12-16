@@ -823,6 +823,16 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 let iccid = self.read_iccid();
                 queue.push_back(Event::Iccid(t, iccid));
             }
+            if self.state.take_serving_system_request() {
+                // Registered without a PLMN: the answer says whether it
+                // is still the same network (the old PLMN was kept only
+                // until now).
+                match self.clients.as_mut().map(|c| c.nas.serving_system(TIMEOUT)) {
+                    Some(Ok(s)) => queue.push_back(Event::ServingSystemAnswer(s)),
+                    Some(Err(e)) => warn!("NAS Get Serving System: {e}"),
+                    None => {}
+                }
+            }
             if let Some(r) = self.state.take_plmn_name_request() {
                 let names = self.clients.as_mut().and_then(|c| {
                     c.nas

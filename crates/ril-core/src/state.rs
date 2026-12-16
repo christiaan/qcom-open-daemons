@@ -25,6 +25,11 @@ pub enum Event {
     /// Ignored while the radio isn't on (see
     /// [`Notification::RadioStateChanged`]).
     ServingSystem(nas::ServingSystem),
+    /// The NAS Get Serving System response to a
+    /// [`RilState::take_serving_system_request`]. Unlike an indication it
+    /// is complete: nothing is carried over from the last serving system,
+    /// so a PLMN it lacks is really gone.
+    ServingSystemAnswer(nas::ServingSystem),
     /// NAS Get Signal Info response or Signal Info indication. Ignored
     /// while the radio isn't on.
     SignalInfo(nas::SignalInfo),
@@ -97,6 +102,13 @@ pub enum Notification {
     CurrentSignalStrength(SignalStrength),
 }
 
+/// Whether `ss` names a PLMN (MCC and MNC that make a numeric).
+fn has_plmn(ss: &nas::ServingSystem) -> bool {
+    ss.plmn
+        .as_ref()
+        .is_some_and(|p| network::plmn_numeric(p.mcc, p.mnc, ss.mnc_three_digits).is_some())
+}
+
 /// Per-slot settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Config {
@@ -144,6 +156,14 @@ pub struct RilState {
     iccid_requested: bool,
     /// The last serving system, while the radio is on.
     serving_system: Option<nas::ServingSystem>,
+    /// The PLMN of `serving_system` was kept from before: an indication
+    /// that left it out arrived while registration stayed on the same
+    /// home network (e.g. back on LTE after a call on UMTS). Only good
+    /// until the Get Serving System answer in `serving_system_wanted`.
+    plmn_carried: bool,
+    /// A registered serving system arrived without a usable PLMN: ask the
+    /// modem ([`RilState::take_serving_system_request`]).
+    serving_system_wanted: bool,
     registration: Registration,
     signal: SignalStrength,
     /// The SIM's service provider name (NAS Operator Name).
@@ -165,6 +185,8 @@ impl RilState {
             card_gen: 0,
             iccid_requested: false,
             serving_system: None,
+            plmn_carried: false,
+            serving_system_wanted: false,
             registration: Registration::default(),
             signal: SignalStrength::default(),
             spn: None,
@@ -212,10 +234,51 @@ impl RilState {
             Event::ServingSystem(ss) if self.radio == RadioState::On => {
                 // A Serving System indication may leave out optional TLVs
                 // that didn't change; fill them from the last one.
-                let ss = match self.serving_system.take() {
-                    Some(prev) => network::merge_serving_system(&prev, ss),
+                let mut ss = ss;
+                // A PLMN that isn't one counts as absent.
+                if !has_plmn(&ss) {
+                    ss.plmn = None;
+                }
+                self.plmn_carried = false;
+                let prev = self.serving_system.take();
+                let mut ss = match &prev {
+                    Some(prev) => network::merge_serving_system(prev, ss),
                     None => ss,
                 };
+                let registered = ss.registration.state == nas::registration_state::REGISTERED;
+                if registered {
+                    self.reject = None;
+                }
+                if !registered || has_plmn(&ss) {
+                    self.serving_system_wanted = false;
+                } else {
+                    // Registered without a PLMN (a move to another RAT
+                    // can do that): ask the modem. Until it answers,
+                    // keep the old PLMN only if the phone is still
+                    // registered on the same home network, so that the
+                    // name and the country don't blink out.
+                    self.serving_system_wanted = true;
+                    if let Some(p) = prev.as_ref().filter(|p| {
+                        p.registration.state == nas::registration_state::REGISTERED
+                            && has_plmn(p)
+                            && p.roaming != Some(nas::roaming::ON)
+                            && ss.roaming != Some(nas::roaming::ON)
+                    }) {
+                        ss.plmn.clone_from(&p.plmn);
+                        ss.mnc_three_digits = p.mnc_three_digits;
+                        self.plmn_carried = true;
+                    }
+                }
+                self.serving_system = Some(ss);
+                self.refresh_registration();
+            }
+            Event::ServingSystemAnswer(ss) if self.radio == RadioState::On => {
+                let mut ss = ss;
+                if !has_plmn(&ss) {
+                    ss.plmn = None;
+                }
+                self.plmn_carried = false;
+                self.serving_system_wanted = false;
                 if ss.registration.state == nas::registration_state::REGISTERED {
                     self.reject = None;
                 }
@@ -229,7 +292,10 @@ impl RilState {
                 self.reject = Some(r);
                 self.refresh_registration();
             }
-            Event::ServingSystem(_) | Event::SignalInfo(_) | Event::NetworkReject(_) => {}
+            Event::ServingSystem(_)
+            | Event::ServingSystemAnswer(_)
+            | Event::SignalInfo(_)
+            | Event::NetworkReject(_) => {}
             Event::OperatorName(on) => {
                 // Only while a card is in: a late answer about a removed
                 // card would name the wrong operator.
@@ -329,6 +395,14 @@ impl RilState {
         self.spn = None;
         self.plmn_names = None;
         self.plmn_name_asked = None;
+        // A PLMN kept from before belongs to the old card's registration.
+        if self.plmn_carried {
+            if let Some(ss) = self.serving_system.as_mut() {
+                ss.plmn = None;
+            }
+            self.plmn_carried = false;
+        }
+        self.serving_system_wanted = false;
     }
 
     fn card_present(&self) -> bool {
@@ -342,6 +416,8 @@ impl RilState {
         // what NAS said before is stale.
         if new != RadioState::On {
             self.serving_system = None;
+            self.plmn_carried = false;
+            self.serving_system_wanted = false;
             self.reject = None;
             self.registration = Registration::default();
             self.signal = SignalStrength::default();
@@ -376,6 +452,14 @@ impl RilState {
         }
         self.iccid_requested = true;
         Some(CardToken(self.card_gen))
+    }
+
+    /// Whether the service should send NAS Get Serving System now: a
+    /// registered serving system came without a PLMN. Handed out once per
+    /// such indication; apply the response as
+    /// [`Event::ServingSystemAnswer`].
+    pub fn take_serving_system_request(&mut self) -> bool {
+        std::mem::take(&mut self.serving_system_wanted) && self.radio == RadioState::On
     }
 
     /// Whether the service should send NAS Get PLMN Name now: registered
@@ -967,5 +1051,146 @@ mod tests {
         s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF)));
         assert_eq!(s.operator().unwrap().alpha_long, "20499");
         assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20499");
+    }
+
+    fn reg_ind(state: u8, ifs: &[i8], roam: Option<u8>, plmn: Option<(u16, u16, &str)>) -> Message {
+        serving_system_msg(
+            true,
+            state,
+            attach_state::ATTACHED,
+            attach_state::ATTACHED,
+            ifs,
+            roam,
+            &[],
+            plmn,
+            Some(service_status::AVAILABLE),
+        )
+    }
+
+    fn numeric(s: &RilState) -> Option<String> {
+        s.operator().map(|o| o.operator_numeric.clone())
+    }
+
+    /// After a call on UMTS, the indication for the return to LTE has no
+    /// PLMN TLV (log of image p1219c).
+    #[test]
+    fn cs_fallback_keeps_plmn_until_answer() {
+        let reg = registration_state::REGISTERED;
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::NAS, &lte_registered()));
+        assert_eq!(numeric(&s).as_deref(), Some("20408"));
+        assert!(!s.take_serving_system_request());
+        // Call: HSPA, with its PLMN.
+        let umts = reg_ind(
+            reg,
+            &[radio_interface::UMTS],
+            Some(roaming::OFF),
+            Some((204, 8, "KPN")),
+        );
+        s.apply(event(service::NAS, &umts));
+        assert_eq!(numeric(&s).as_deref(), Some("20408"));
+        assert!(!s.take_serving_system_request());
+        // Back on LTE, no PLMN TLV: the name stays and the modem is asked.
+        let back = reg_ind(reg, &[radio_interface::LTE], None, None);
+        s.apply(event(service::NAS, &back));
+        assert_eq!(numeric(&s).as_deref(), Some("20408"));
+        assert_eq!(s.operator().unwrap().alpha_long, "KPN");
+        assert!(s.take_serving_system_request());
+        // Asked once, not again.
+        assert!(!s.take_serving_system_request());
+        // The answer has the PLMN: same registration, nothing to notify.
+        let answer = nas::ServingSystem::parse(&serving_system_msg(
+            false,
+            reg,
+            attach_state::DETACHED,
+            attach_state::ATTACHED,
+            &[radio_interface::LTE],
+            Some(roaming::OFF),
+            &[11],
+            Some((204, 8, "KPN")),
+            Some(service_status::AVAILABLE),
+        ))
+        .unwrap();
+        s.apply(Event::ServingSystemAnswer(answer));
+        assert_eq!(numeric(&s).as_deref(), Some("20408"));
+        assert!(!s.take_serving_system_request());
+    }
+
+    #[test]
+    fn cs_fallback_answer_without_plmn_clears() {
+        let reg = registration_state::REGISTERED;
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::NAS, &lte_registered()));
+        let umts = reg_ind(reg, &[radio_interface::UMTS], Some(roaming::OFF), None);
+        s.apply(event(service::NAS, &umts));
+        assert!(s.take_serving_system_request());
+        // The modem has no PLMN either: nothing stale stays.
+        let none =
+            nas::ServingSystem::parse(&reg_ind(reg, &[radio_interface::UMTS], None, None)).unwrap();
+        assert_eq!(
+            s.apply(Event::ServingSystemAnswer(none)),
+            vec![NetworkStateChanged]
+        );
+        assert_eq!(numeric(&s), None);
+        assert_eq!(s.data_registration().registered_plmn, "");
+        assert!(!s.take_serving_system_request());
+    }
+
+    #[test]
+    fn plmn_not_kept_across_deregistration_or_roaming() {
+        let reg = registration_state::REGISTERED;
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::NAS, &lte_registered()));
+        // Lost service, then registered again without a PLMN: not
+        // the same registration, the old PLMN is gone.
+        let lost = reg_ind(registration_state::SEARCHING, &[], None, None);
+        s.apply(event(service::NAS, &lost));
+        assert_eq!(numeric(&s), None);
+        assert!(!s.take_serving_system_request());
+        let back = reg_ind(reg, &[radio_interface::LTE], Some(roaming::OFF), None);
+        s.apply(event(service::NAS, &back));
+        assert_eq!(numeric(&s), None);
+        assert!(s.take_serving_system_request());
+
+        // Roaming onto another PLMN: the new one is shown at once.
+        s.apply(event(service::NAS, &lte_registered()));
+        let de = reg_ind(
+            reg,
+            &[radio_interface::LTE],
+            Some(roaming::ON),
+            Some((262, 1, "Telekom")),
+        );
+        s.apply(event(service::NAS, &de));
+        assert_eq!(numeric(&s).as_deref(), Some("26201"));
+        assert!(!s.take_serving_system_request());
+        // Roaming, then another RAT without a PLMN: not kept (the
+        // country could have changed).
+        let umts = reg_ind(reg, &[radio_interface::UMTS], Some(roaming::ON), None);
+        s.apply(event(service::NAS, &umts));
+        assert_eq!(numeric(&s), None);
+        assert!(s.take_serving_system_request());
+    }
+
+    #[test]
+    fn carried_plmn_goes_with_the_sim() {
+        let reg = registration_state::REGISTERED;
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        s.apply(event(service::NAS, &lte_registered()));
+        let umts = reg_ind(reg, &[radio_interface::UMTS], Some(roaming::OFF), None);
+        s.apply(event(service::NAS, &umts));
+        assert_eq!(numeric(&s).as_deref(), Some("20408"));
+        let absent = card_status_msg(
+            MessageType::Indication,
+            0xffff,
+            &[(card_state::ABSENT, vec![])],
+        );
+        s.apply(event(service::UIM, &absent));
+        assert_eq!(numeric(&s), None);
+        assert!(!s.take_serving_system_request());
     }
 }
