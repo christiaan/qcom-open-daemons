@@ -191,10 +191,24 @@ impl CallTable {
             .or_else(|| self.find(state::WAITING))
     }
 
-    /// The call `rejectCall` ends: the ringing one only. Ending a waiting
-    /// call is `hangupWaitingOrBackground`, not supported yet.
+    /// The call `rejectCall` ends: the ringing one only.
     pub fn to_reject(&self) -> Option<u8> {
         self.find(state::INCOMING)
+    }
+
+    /// The calls `hangupWaitingOrBackground` ends (AT+CHLD=0, TS 22.030):
+    /// the ringing or waiting call if there is one, else every held call.
+    pub fn waiting_or_background(&self) -> Vec<u8> {
+        match self.to_answer() {
+            Some(id) => vec![id],
+            None => self.all(&[state::HOLDING]),
+        }
+    }
+
+    /// The calls `hangupForegroundResumeBackground` ends: the active ones
+    /// (several in a conference), and one still being set up.
+    pub fn foreground(&self) -> Vec<u8> {
+        self.all(&[state::ACTIVE, state::DIALING, state::ALERTING])
     }
 
     /// The call DTMF goes to: the active one.
@@ -203,10 +217,15 @@ impl CallTable {
     }
 
     fn find(&self, st: i32) -> Option<u8> {
+        self.all(&[st]).first().copied()
+    }
+
+    fn all(&self, states: &[i32]) -> Vec<u8> {
         self.calls
             .iter()
-            .find(|c| c.state == st)
-            .and_then(|c| u8::try_from(c.index).ok())
+            .filter(|c| states.contains(&c.state))
+            .filter_map(|c| u8::try_from(c.index).ok())
+            .collect()
     }
 }
 
@@ -350,6 +369,8 @@ mod tests {
         );
         assert!(t.update(&two));
         assert_eq!((t.to_answer(), t.to_reject()), (Some(2), None));
+        assert_eq!(t.waiting_or_background(), vec![2]);
+        assert_eq!(t.foreground(), vec![1]);
 
         // The end of the last call: an empty list, once.
         assert!(t.update(&info(vec![q(1, call_state::END, direction::MT)], &[])));

@@ -1587,6 +1587,38 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
+    /// `hangupWaitingOrBackground`: ends the ringing or waiting call, else
+    /// the held ones. This, not `rejectCall`, is how Telecom's reject of a
+    /// ringing call arrives (`TelephonyConnection.reject`,
+    /// `GsmCdmaCallTracker.hangup(GsmCdmaCall)`).
+    pub fn hangup_waiting_or_background(&mut self) -> i32 {
+        let _ = self.refresh_calls(); // else the last list
+        self.end_calls(self.calls.waiting_or_background())
+    }
+
+    /// `hangupForegroundResumeBackground`: ends the active call (what
+    /// Android sends when the radio is turned off during a call). A held
+    /// call isn't resumed: hold isn't supported.
+    pub fn hangup_foreground(&mut self) -> i32 {
+        let _ = self.refresh_calls(); // else the last list
+        self.end_calls(self.calls.foreground())
+    }
+
+    /// Ends each call; the first error, `INVALID_STATE` without any.
+    fn end_calls(&mut self, ids: Vec<u8>) -> i32 {
+        if ids.is_empty() {
+            return error::INVALID_STATE;
+        }
+        let mut first = error::NONE;
+        for id in ids {
+            let e = self.end_call(id);
+            if first == error::NONE {
+                first = e;
+            }
+        }
+        first
+    }
+
     /// End Call; the call leaves the list once the modem accepted it.
     fn end_call(&mut self, id: u8) -> i32 {
         let e = self.voice_request("End Call", |v| v.end(id, TIMEOUT));
@@ -3683,6 +3715,60 @@ mod tests {
         assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
         r.process(Svc::Voice);
         assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+    }
+
+    #[test]
+    fn hangup_waiting_foreground_and_held() {
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(voice::msg::END_CALL, ok(&[0x10, 1, 0, 1]));
+        let mut r = m.radio();
+        let mut sent = 0;
+        // The ids End Call was sent for since the last look.
+        let mut ended = || {
+            let p = m.voice.payloads(voice::msg::END_CALL);
+            let new: Vec<u8> = p[sent..].iter().map(|p| *p.last().unwrap()).collect();
+            sent = p.len();
+            new
+        };
+        let list = |calls: &[(u8, u8, u8, &str)]| {
+            m.voice
+                .reply(voice::msg::GET_ALL_CALL_INFO, ok(&call_list(calls)))
+        };
+
+        assert_eq!(r.hangup_waiting_or_background(), error::INVALID_STATE);
+        assert_eq!(r.hangup_foreground(), error::INVALID_STATE);
+        assert!(ended().is_empty());
+
+        // A ringing call rejected from the incoming call screen.
+        list(&[(3, cs::INCOMING, MT, "0612345678")]);
+        assert_eq!(r.hangup_waiting_or_background(), error::NONE);
+        assert_eq!(ended(), vec![3]);
+
+        // A waiting call goes first; active and held calls stay.
+        list(&[
+            (1, cs::HOLD, MO, "1"),
+            (2, cs::CONVERSATION, MO, "2"),
+            (4, cs::WAITING, MT, "4"),
+        ]);
+        assert_eq!(r.hangup_waiting_or_background(), error::NONE);
+        assert_eq!(ended(), vec![4]);
+        assert_eq!(r.hangup_foreground(), error::NONE);
+        assert_eq!(ended(), vec![2]);
+
+        // Only a held call.
+        list(&[(1, cs::HOLD, MO, "1")]);
+        assert_eq!(r.hangup_foreground(), error::INVALID_STATE);
+        assert_eq!(r.hangup_waiting_or_background(), error::NONE);
+        assert_eq!(ended(), vec![1]);
+
+        // An active call alone isn't background.
+        list(&[(1, cs::CONVERSATION, MO, "1")]);
+        assert_eq!(r.hangup_waiting_or_background(), error::INVALID_STATE);
+        // The modem's refusal comes through.
+        m.voice
+            .reply(voice::msg::END_CALL, fail(error_code::INTERNAL, &[]));
+        assert_eq!(r.hangup_foreground(), error::MODEM_ERR);
     }
 
     #[test]

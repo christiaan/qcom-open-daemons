@@ -587,10 +587,10 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.h_hangup(_arg_serial, _arg_gsmIndex)
     }
     fn r#hangupForegroundResumeBackground(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#hangupForegroundResumeBackgroundResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_hangupForegroundResumeBackground(_arg_serial)
     }
     fn r#hangupWaitingOrBackground(&self, _arg_serial: i32) -> binder::Result<()> {
-        self.respond(|r| r.r#hangupWaitingOrBackgroundResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_hangupWaitingOrBackground(_arg_serial)
     }
     fn r#isVoNrEnabled(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#isVoNrEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), false))

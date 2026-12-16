@@ -668,6 +668,16 @@ impl RadioVoice {
         self.respond(|r| r.r#hangupConnectionResponse(&info(serial, e)))
     }
 
+    pub(super) fn h_hangupWaitingOrBackground(&self, serial: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.hangup_waiting_or_background());
+        self.respond(|r| r.r#hangupWaitingOrBackgroundResponse(&info(serial, e)))
+    }
+
+    pub(super) fn h_hangupForegroundResumeBackground(&self, serial: i32) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.hangup_foreground());
+        self.respond(|r| r.r#hangupForegroundResumeBackgroundResponse(&info(serial, e)))
+    }
+
     pub(super) fn h_getCurrentCalls(&self, serial: i32) -> binder::Result<()> {
         let (e, calls) = self.slot.with(|r| r.current_calls());
         let calls: Vec<_> = calls.iter().map(convert::call).collect();
