@@ -163,7 +163,43 @@ pub fn network_name(n: &EncodedName) -> String {
         name_encoding::UNICODE => ucs2(&n.bytes, false),
         _ => String::from_utf8_lossy(&n.bytes).into_owned(),
     };
-    clean(&s)
+    printable(&s)
+}
+
+/// The operator name of NAS Get Serving System's Current PLMN TLV (0x12),
+/// from its description string. That TLV is a bare string with no
+/// encoding field, and the modem fills it with whatever it has: UTF-8
+/// lossy-decoded here, so bytes that weren't text arrive as U+FFFD, and a
+/// fixed buffer may carry bytes after the first NUL (doha_android#222: the
+/// registered LTE name showed garbage). UCS-2LE in it (every second byte
+/// NUL) is decoded; otherwise the text stops at the first NUL. A name
+/// with a control character or U+FFFD left isn't a name: it is dropped
+/// whole, so the PLMN's name from the modem (Get PLMN Name), the SPN or
+/// the numeric PLMN stands in. See [`printable`].
+pub fn serving_name(description: &str) -> String {
+    let b = description.as_bytes();
+    let ucs2_le = b.len() >= 4
+        && b.len().is_multiple_of(2)
+        && b.chunks_exact(2).all(|p| p[1] == 0 && p[0] != 0);
+    let s = if ucs2_le {
+        ucs2(b, false)
+    } else {
+        description.split('\0').next().unwrap_or("").to_string()
+    };
+    printable(&s)
+}
+
+/// `s` cleaned ([`clean`]), or empty if it holds a control character
+/// or U+FFFD: Android shows those
+/// as garbage.
+pub fn printable(s: &str) -> String {
+    let s = clean(s);
+    if s.chars()
+        .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+    {
+        return String::new();
+    }
+    s
 }
 
 /// Drops NULs and surrounding white space.
@@ -238,5 +274,29 @@ mod tests {
             "OK"
         );
         assert_eq!(network_name(&n(name_encoding::ASCII7, 0, b" Net\0")), "Net");
+        // Bytes that aren't text in the stated coding: no name, no garbage.
+        assert_eq!(
+            network_name(&n(name_encoding::ASCII7, 0, &[b'K', 0xe8, 0x32])),
+            ""
+        );
+        assert_eq!(
+            network_name(&n(name_encoding::UNSPECIFIED, 0, &[0x01, b'A'])),
+            ""
+        );
+    }
+
+    #[test]
+    fn serving_names() {
+        assert_eq!(serving_name("KPN"), "KPN");
+        assert_eq!(serving_name("KPN\0\0"), "KPN");
+        // Stale bytes after the terminator.
+        assert_eq!(serving_name("KPN\0\u{1}\u{7f}xx"), "KPN");
+        // Not text (invalid UTF-8 arrives as U+FFFD), or control characters.
+        assert_eq!(serving_name("\u{fffd}\u{fffd}KPN"), "");
+        assert_eq!(serving_name("\u{1}KPN"), "");
+        assert_eq!(serving_name("\0\0\0"), "");
+        // UCS-2LE in the string.
+        assert_eq!(serving_name("K\0P\0N\0"), "KPN");
+        assert_eq!(serving_name("Ab"), "Ab");
     }
 }

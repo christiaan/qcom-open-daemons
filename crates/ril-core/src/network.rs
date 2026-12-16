@@ -199,7 +199,7 @@ pub fn registration(ss: &ServingSystem, emergency_calls: bool) -> Registration {
         .as_ref()
         .and_then(|p| Some((p, plmn_numeric(p.mcc, p.mnc, ss.mnc_three_digits)?)));
     let names = |p: &qmi::nas::Plmn, numeric: String| {
-        let name = p.description.trim_end_matches('\0').trim().to_string();
+        let name = crate::text::serving_name(&p.description);
         OperatorInfo {
             alpha_long: name.clone(),
             alpha_short: name,

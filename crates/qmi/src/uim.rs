@@ -66,6 +66,18 @@ pub mod card_state {
     }
 }
 
+/// `QmiUimCardError` (libqmi), the code a card in state ERROR reports.
+pub mod card_error {
+    pub const UNKNOWN: u8 = 0;
+    pub const POWER_DOWN: u8 = 1;
+    pub const POLL: u8 = 2;
+    pub const NO_ATR_RECEIVED: u8 = 3;
+    pub const VOLTAGE_MISMATCH: u8 = 4;
+    pub const PARITY: u8 = 5;
+    pub const POSSIBLY_REMOVED: u8 = 6;
+    pub const TECHNICAL: u8 = 7;
+}
+
 /// `QmiUimPinState`.
 pub mod pin_state {
     pub const NOT_INITIALIZED: u8 = 0;
@@ -190,6 +202,19 @@ pub struct Card {
     /// `QmiUimCardError`, meaningful when `state` is [`card_state::ERROR`].
     pub error: u8,
     pub applications: Vec<Application>,
+}
+
+impl Card {
+    /// The slot is empty: ABSENT, or the ERROR the doha modem reports for
+    /// an empty slot (error "no ATR received" and no applications; seen at
+    /// boot and 13 s after a removal, doha_android#251). Any other error
+    /// is a real card fault.
+    pub fn is_empty_slot(&self) -> bool {
+        self.state == card_state::ABSENT
+            || (self.state == card_state::ERROR
+                && self.error == card_error::NO_ATR_RECEIVED
+                && self.applications.is_empty())
+    }
 }
 
 impl Decode for Card {

@@ -136,6 +136,8 @@ pub fn card_status(
         return out;
     };
     out.card_state = match c.state {
+        // An empty slot, not a card fault (see `Card::is_empty_slot`).
+        _ if c.is_empty_slot() => card::STATE_ABSENT,
         card_state::PRESENT => card::STATE_PRESENT,
         card_state::ERROR => card::STATE_ERROR,
         _ => card::STATE_ABSENT,
@@ -318,13 +320,23 @@ pub(crate) mod tests {
         gw_primary: u16,
         cards: &[(u8, Vec<Vec<u8>>)],
     ) -> Message {
+        card_status_msg_error(t, gw_primary, cards, 0)
+    }
+
+    /// As [`card_status_msg`], with `error` (`QmiUimCardError`) on every card.
+    pub fn card_status_msg_error(
+        t: MessageType,
+        gw_primary: u16,
+        cards: &[(u8, Vec<Vec<u8>>)],
+        error: u8,
+    ) -> Message {
         let mut v = Vec::new();
         v.extend_from_slice(&gw_primary.to_le_bytes());
         v.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
         v.push(cards.len() as u8);
         for (state, apps) in cards {
             // state, upin state/retries/puk retries, error
-            v.extend_from_slice(&[*state, pin_state::NOT_INITIALIZED, 0, 0, 0]);
+            v.extend_from_slice(&[*state, pin_state::NOT_INITIALIZED, 0, 0, error]);
             v.push(apps.len() as u8);
             for a in apps {
                 v.extend_from_slice(a);
@@ -456,6 +468,43 @@ pub(crate) mod tests {
         );
         assert_eq!(
             card_status(&parse(&m), 0, None).card_state,
+            card::STATE_ERROR
+        );
+        // The modem's empty slot: ERROR, "no ATR received", no
+        // applications. Absent; any other error stays an error.
+        let with_error = |state, error: u8, apps: Vec<Vec<u8>>| {
+            card_status_msg_error(MessageType::Response, 0xffff, &[(state, apps)], error)
+        };
+        use uim::card_error;
+        let c = |m: &Message| card_status(&parse(m), 0, None).card_state;
+        assert_eq!(
+            c(&with_error(
+                card_state::ERROR,
+                card_error::NO_ATR_RECEIVED,
+                vec![]
+            )),
+            card::STATE_ABSENT
+        );
+        assert_eq!(
+            c(&with_error(
+                card_state::ERROR,
+                card_error::POSSIBLY_REMOVED,
+                vec![]
+            )),
+            card::STATE_ERROR
+        );
+        assert_eq!(
+            c(&with_error(
+                card_state::ERROR,
+                card_error::NO_ATR_RECEIVED,
+                vec![app_bytes(
+                    app_type::USIM,
+                    app_state::DETECTED,
+                    (0, 0),
+                    USIM_AID,
+                    0
+                )]
+            )),
             card::STATE_ERROR
         );
         // No cards at all.

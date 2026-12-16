@@ -236,7 +236,7 @@ impl RilState {
                 // An indication without TLV 0x10 (sent for NITZ names, say)
                 // says nothing about the SPN: keep it.
                 if let (true, Some(spn)) = (self.card_present(), on.spn) {
-                    let name = text::clean(&text::sim_alpha(&spn.name));
+                    let name = text::printable(&text::sim_alpha(&spn.name));
                     self.spn = (!name.is_empty()).then_some(name);
                     self.refresh_registration();
                 }
@@ -295,13 +295,13 @@ impl RilState {
             .registration
             .operator
             .as_ref()
-            .map(|o| &o.operator_numeric)
+            .map(|o| o.operator_numeric.clone())
         else {
             return;
         };
         let roaming = ss.roaming == Some(nas::roaming::ON);
         let names = match (&self.plmn_names, &self.spn) {
-            (Some((n, names)), _) if n == numeric => Some(names.clone()),
+            (Some((n, names)), _) if *n == numeric => Some(names.clone()),
             (_, Some(spn)) if !roaming => Some(NetworkNames {
                 long: spn.clone(),
                 short: spn.clone(),
@@ -311,6 +311,15 @@ impl RilState {
         if let Some(names) = names {
             network::fill_operator_names(&mut self.registration, &names);
         }
+        // Still nameless (the serving system's was garbage, no PLMN name
+        // yet, roaming without one): the numeric PLMN, as Android would
+        // show it. Recomputed on every refresh, so a name that arrives
+        // later replaces it.
+        let numeric = NetworkNames {
+            long: numeric.clone(),
+            short: numeric.clone(),
+        };
+        network::fill_operator_names(&mut self.registration, &numeric);
     }
 
     /// Drops the names that depend on the card: its SPN, and the modem's
@@ -377,7 +386,7 @@ impl RilState {
     pub fn take_plmn_name_request(&mut self) -> Option<PlmnNameRequest> {
         let ss = self.serving_system.as_ref()?;
         let p = ss.plmn.as_ref()?;
-        if !text::clean(&p.description).is_empty() {
+        if !text::serving_name(&p.description).is_empty() {
             return None;
         }
         let op = self.registration.operator.as_ref()?;
@@ -846,6 +855,32 @@ mod tests {
     }
 
     #[test]
+    fn garbage_serving_name_is_replaced() {
+        let mut s = RilState::new(Config::default());
+        s.apply(mode(dms::operating_mode::ONLINE));
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        // The serving system's description isn't text: no garbage to
+        // Android, the modem is asked for the PLMN's name instead.
+        s.apply(event(
+            service::NAS,
+            &lte_on((204, 99, "\u{fffd}\u{1}\u{fffd}x"), roaming::OFF),
+        ));
+        let op = s.operator().unwrap();
+        assert_eq!(
+            (op.alpha_long.as_str(), op.alpha_short.as_str()),
+            ("20499", "20499")
+        );
+        let req = s.take_plmn_name_request().unwrap();
+        s.apply(Event::PlmnName(req.numeric.clone(), Some(plmn_name())));
+        let op = s.operator().unwrap();
+        assert!(!op.alpha_long.is_empty() && op.alpha_long != "20499");
+        assert!(op
+            .alpha_long
+            .chars()
+            .all(|c| !c.is_control() && c != '\u{fffd}'));
+    }
+
+    #[test]
     fn operator_names_fill_in() {
         let mut s = RilState::new(Config::default());
         s.apply(mode(dms::operating_mode::ONLINE));
@@ -859,7 +894,8 @@ mod tests {
             s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF))),
             vec![NetworkStateChanged]
         );
-        assert_eq!(s.operator().unwrap().alpha_long, "");
+        // The numeric PLMN stands in until the name arrives.
+        assert_eq!(s.operator().unwrap().alpha_long, "20499");
         let req = s.take_plmn_name_request().unwrap();
         assert_eq!((req.mcc, req.mnc, req.numeric.as_str()), (204, 99, "20499"));
         assert_eq!(req.payload()[..7], [0x01, 4, 0, 204, 0, 99, 0]);
@@ -893,7 +929,7 @@ mod tests {
         s.apply(event(service::NAS, &lte_on((204, 4, ""), roaming::OFF)));
         let req = s.take_plmn_name_request().unwrap();
         s.apply(Event::PlmnName(req.numeric, None));
-        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(s.operator().unwrap().alpha_long, "20404");
         assert_eq!(
             s.apply(event(service::NAS, &operator_name_ind(b"Test SPN\xff\xff"))),
             vec![NetworkStateChanged]
@@ -901,7 +937,7 @@ mod tests {
         assert_eq!(s.service_provider_name(), Some("Test SPN"));
         assert_eq!(s.operator().unwrap().alpha_short, "Test SPN");
         s.apply(event(service::NAS, &lte_on((204, 4, ""), roaming::ON)));
-        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(s.operator().unwrap().alpha_long, "20404");
 
         // An Operator Name indication without the SPN TLV keeps it.
         assert_eq!(
@@ -929,7 +965,7 @@ mod tests {
         assert_eq!(s.service_provider_name(), None);
         s.apply(event(service::UIM, &usim(app_state::READY)));
         s.apply(event(service::NAS, &lte_on((204, 99, ""), roaming::OFF)));
-        assert_eq!(s.operator().unwrap().alpha_long, "");
+        assert_eq!(s.operator().unwrap().alpha_long, "20499");
         assert_eq!(s.take_plmn_name_request().unwrap().numeric, "20499");
     }
 }
