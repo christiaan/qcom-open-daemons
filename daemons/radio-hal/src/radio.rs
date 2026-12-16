@@ -2056,6 +2056,39 @@ pub fn refused((e, c): (i32, i32)) -> (i32, DataCallResult) {
     (e, DataCallResult::failure(c))
 }
 
+/// Reads what arrived on the call's WDS sockets, without waiting, and
+/// drops each leg the network disconnected or whose client went away.
+/// The last such leg's `DataCallFailCause`; `None` if all are still up.
+fn drop_lost_legs<T: Transport>(call: &mut Call<T>) -> Option<i32> {
+    let cid = call.cid();
+    let mut lost = None;
+    call.legs.retain_mut(|leg| {
+        let c = leg.wds.client();
+        while matches!(c.process(Some(Duration::ZERO)), Ok(true)) {}
+        let mut gone = c.is_gone().then_some(cause::ERROR_UNSPECIFIED);
+        while let Ok(Some(m)) = c.next_indication(Some(Duration::ZERO)) {
+            if m.msg_id() != qmi::wds::msg::PACKET_SERVICE_STATUS {
+                continue;
+            }
+            match qmi::wds::PacketServiceStatus::parse(&m) {
+                Ok(s) if s.status == qmi::wds::connection_status::DISCONNECTED => {
+                    let why = rdata::fail_cause(&s.end);
+                    info!(
+                        "data call {cid} IPv{}: disconnected, {:?} -> cause {why:#x}",
+                        leg.family, s.end
+                    );
+                    gone = Some(why);
+                }
+                Ok(s) => info!("data call {cid} IPv{}: status {}", leg.family, s.status),
+                Err(e) => warn!("data call {cid}: Packet Service Status: {e}"),
+            }
+        }
+        lost = gone.or(lost);
+        gone.is_none()
+    });
+    lost
+}
+
 impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// `setupDataCall` step 1, under the radio's lock: the safety gate,
     /// the plan and a mux id. `Err` is the answer to give at once:
@@ -2140,6 +2173,19 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         if out.format_done {
             self.data.format_set = true;
         }
+        // A disconnect that came during the setup: no call to hand out if
+        // it took every family, else what is left of it.
+        if let Some(c) = drop_lost_legs(&mut call) {
+            if call.legs.is_empty() {
+                Teardown {
+                    platform: out.platform,
+                    call,
+                    stop: false,
+                }
+                .run();
+                return (error::NONE, DataCallResult::failure(c));
+            }
+        }
         call.update_result();
         let r = call.result.clone();
         info!(
@@ -2151,8 +2197,6 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         );
         debug!("data call {}: {r:?}", r.cid);
         self.data.calls.push(call);
-        // A disconnect that came during the setup.
-        self.process_data();
         (error::NONE, r)
     }
 
@@ -2219,33 +2263,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let mut i = 0;
         while i < self.data.calls.len() {
             let call = &mut self.data.calls[i];
-            let cid = call.cid();
-            let before = call.legs.len();
-            call.legs.retain_mut(|leg| {
-                let c = leg.wds.client();
-                while matches!(c.process(Some(Duration::ZERO)), Ok(true)) {}
-                let mut keep = !c.is_gone();
-                while let Ok(Some(m)) = c.next_indication(Some(Duration::ZERO)) {
-                    if m.msg_id() != qmi::wds::msg::PACKET_SERVICE_STATUS {
-                        continue;
-                    }
-                    match qmi::wds::PacketServiceStatus::parse(&m) {
-                        Ok(s) if s.status == qmi::wds::connection_status::DISCONNECTED => {
-                            info!(
-                                "data call {cid} IPv{}: disconnected, {:?} -> cause {:#x}",
-                                leg.family,
-                                s.end,
-                                rdata::fail_cause(&s.end)
-                            );
-                            keep = false;
-                        }
-                        Ok(s) => info!("data call {cid} IPv{}: status {}", leg.family, s.status),
-                        Err(e) => warn!("data call {cid}: Packet Service Status: {e}"),
-                    }
-                }
-                keep
-            });
-            if call.legs.len() == before {
+            if drop_lost_legs(call).is_none() {
                 i += 1;
                 continue;
             }
@@ -4158,6 +4176,46 @@ mod data_tests {
             .indicate(wds::msg::PACKET_SERVICE_STATUS, &[0x01, 2, 0, 2, 0]);
         r.process_data();
         assert_eq!(r.callbacks().log().len(), 2);
+    }
+
+    /// Packet Service Status: disconnected, call end reason 1009.
+    const DISCONNECTED: &[u8] = &[0x01, 2, 0, 1, 0, 0x10, 2, 0, 0xf1, 0x03];
+
+    #[test]
+    fn disconnect_during_setup_is_a_failure() {
+        let (_m, d, mut r) = setup(true);
+        r.callbacks().clear();
+        let s = r
+            .begin_setup_data_call(&profile(protocol::IP))
+            .ok()
+            .unwrap();
+        let out = s.run();
+        d.wds_svc(0)
+            .indicate(wds::msg::PACKET_SERVICE_STATUS, DISCONNECTED);
+        let (e, res) = r.finish_setup_data_call(out);
+        assert_eq!((e, res.cause), (error::NONE, cause::NETWORK_FAILURE));
+        assert_eq!((res.cid, res.ifname.as_str()), (0, ""));
+        assert!(r.data_call_list().is_empty());
+        assert_eq!(
+            d.link_ops().last(),
+            Some(&LinkOp::Delete("rmnet_data0".into()))
+        );
+        // Android never had the call: the answer is enough.
+        assert!(r.callbacks().log().is_empty());
+
+        // One family of two lost: a success with the other.
+        let s = r
+            .begin_setup_data_call(&profile(protocol::IPV4V6))
+            .ok()
+            .unwrap();
+        let out = s.run();
+        d.wds_svc(2)
+            .indicate(wds::msg::PACKET_SERVICE_STATUS, DISCONNECTED);
+        let (e, res) = r.finish_setup_data_call(out);
+        assert_eq!((e, res.cause), (error::NONE, cause::NONE));
+        assert_eq!(res.protocol, protocol::IP);
+        assert_eq!(res.addresses, vec!["192.0.2.10/30"]);
+        assert_eq!(r.data_call_list(), vec![res]);
     }
 
     #[test]
