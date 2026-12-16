@@ -165,6 +165,15 @@ impl CallTable {
         changed
     }
 
+    /// Forgets call `id` (the modem accepted End Call for it), so that it
+    /// isn't shown as active if the modem's next list doesn't come; true
+    /// if it was listed.
+    pub fn remove(&mut self, id: u8) -> bool {
+        let n = self.calls.len();
+        self.calls.retain(|c| c.index != i32::from(id));
+        self.calls.len() != n
+    }
+
     /// Forgets every call (the modem went away); true if there were any.
     pub fn clear(&mut self) -> bool {
         let had = !self.calls.is_empty();
@@ -347,6 +356,10 @@ mod tests {
         assert!(t.calls().is_empty());
         assert_eq!(t.to_answer(), None);
         assert!(!t.clear());
+        t.update(&ring);
+        assert!(!t.remove(2));
+        assert!(t.remove(1));
+        assert!(t.calls().is_empty());
         t.update(&ring);
         assert!(t.clear());
     }

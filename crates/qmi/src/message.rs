@@ -117,11 +117,15 @@ pub mod error_code {
     pub const CLIENT_IDS_EXHAUSTED: u16 = 5;
     pub const INVALID_PIN_ID: u16 = 11;
     pub const INCORRECT_PIN: u16 = 12;
+    /// No call (libqmi `OUT_OF_CALL`).
+    pub const OUT_OF_CALL: u16 = 15;
     pub const NO_EFFECT: u16 = 26;
     pub const PIN_BLOCKED: u16 = 35;
     pub const PIN_ALWAYS_BLOCKED: u16 = 36;
     pub const INVALID_ID: u16 = 41;
     pub const INVALID_ARGUMENT: u16 = 48;
+    /// libqmi `NO_ENTRY`.
+    pub const NO_ENTRY: u16 = 50;
     pub const DEVICE_NOT_READY: u16 = 52;
     pub const ENCODING: u16 = 58;
     /// DMS Set Operating Mode: the modem can't go from its current mode

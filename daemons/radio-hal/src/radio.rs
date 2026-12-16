@@ -251,7 +251,6 @@ struct PendingAck {
     sms_on_ims: Option<bool>,
 }
 
-/// Maps a failed QMI exchange to the `RadioError` to answer.
 /// "id:state ..." of a call list, for the log (no numbers).
 fn describe_calls(i: &voice::AllCallInfo) -> String {
     if i.calls.is_empty() {
@@ -264,6 +263,13 @@ fn describe_calls(i: &voice::AllCallInfo) -> String {
         .join(" ")
 }
 
+/// Whether the modem's refusal of Get All Call Info means there is no call.
+fn means_no_calls(e: &qmi::Error) -> bool {
+    matches!(e, qmi::Error::Qmi(r)
+        if matches!(r.error, qmi::error_code::OUT_OF_CALL | qmi::error_code::NO_ENTRY))
+}
+
+/// Maps a failed QMI exchange to the `RadioError` to answer.
 pub fn radio_error_of(e: &qmi::Error) -> i32 {
     match e {
         qmi::Error::ServiceGone | qmi::Error::Io(_) => error::RADIO_NOT_AVAILABLE,
@@ -421,6 +427,9 @@ pub struct Radio<T: Transport, C: Callbacks> {
     lte_info: Option<nas::LteSystemInfo>,
     /// The last call list the modem gave.
     calls: CallTable,
+    /// The modem sends All Call Status (Indication Register succeeded), so
+    /// that `calls` follows it without asking.
+    call_indications: bool,
     data: Data<T>,
     cb: C,
 }
@@ -446,6 +455,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             selection: None,
             lte_info: None,
             calls: CallTable::default(),
+            call_indications: false,
             data: Data::default(),
             cb,
         }
@@ -590,15 +600,12 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             warn!("the modem has no Voice service: no calls");
             return;
         };
-        if let Err(e) = v.register_indications(true, TIMEOUT) {
+        let r = v.register_indications(true, TIMEOUT);
+        self.call_indications = r.is_ok();
+        if let Err(e) = r {
             warn!("Voice Indication Register: {e}");
         }
-        match v.all_call_info(TIMEOUT) {
-            Ok(i) => {
-                self.calls.update(&i);
-            }
-            Err(e) => warn!("Voice Get All Call Info: {e}"),
-        }
+        let _ = self.refresh_calls(); // logged
     }
 
     /// The MT SMS route set at attach.
@@ -616,6 +623,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         self.mode_poll = None;
         self.sms_route = SmsRoute::Unknown;
         self.pending_ack = None;
+        self.call_indications = false;
         self.drop_data_calls();
         self.apply(Event::ModemGone);
         // Calls don't survive the modem; Android re-reads the list.
@@ -1511,11 +1519,22 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         match voice::AllCallInfo::parse_indication(m) {
             Ok(i) => {
                 info!("call status: {}", describe_calls(&i));
-                if self.calls.update(&i) {
-                    self.cb.call_state_changed();
-                }
+                self.update_calls(&i);
             }
             Err(e) => warn!("Voice All Call Status: {e}"),
+        }
+    }
+
+    /// Records the modem's list; `callStateChanged` if it changed. The
+    /// callback is a oneway indication sent with the radio's lock held, as
+    /// all of [`Callbacks`]: it doesn't wait for Android, whose answer
+    /// (`getCurrentCalls`) is a new request that takes the lock after us.
+    fn update_calls(&mut self, i: &voice::AllCallInfo) {
+        if let Some(e) = &i.party_error {
+            warn!("Voice call list: remote parties left out: {e}");
+        }
+        if self.calls.update(i) {
+            self.cb.call_state_changed();
         }
     }
 
@@ -1527,7 +1546,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             Ok(n) => n,
             Err(e) => return e,
         };
-        match self.voice().map(|v| v.dial(&number, TIMEOUT)) {
+        let r = self.voice().map(|v| v.dial(&number, TIMEOUT));
+        self.drain();
+        match r {
             Ok(Ok(id)) => {
                 info!("dialing, call {id}");
                 error::NONE
@@ -1542,37 +1563,49 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
 
     /// `acceptCall`: answers the ringing call (or else the waiting one).
     pub fn accept_call(&mut self) -> i32 {
-        self.refresh_calls();
+        let _ = self.refresh_calls(); // else the last list
         let Some(id) = self.calls.to_answer() else {
             return error::INVALID_STATE;
         };
-        self.end_or_answer("Answer Call", |v| v.answer(id, TIMEOUT))
+        self.voice_request("Answer Call", |v| v.answer(id, TIMEOUT))
     }
 
     /// `rejectCall`: ends the ringing call.
     pub fn reject_call(&mut self) -> i32 {
-        self.refresh_calls();
+        let _ = self.refresh_calls(); // else the last list
         let Some(id) = self.calls.to_reject() else {
             return error::INVALID_STATE;
         };
-        self.end_or_answer("End Call", |v| v.end(id, TIMEOUT))
+        self.end_call(id)
     }
 
     /// `hangup`: ends the call with the modem's id (`gsmIndex`).
     pub fn hangup(&mut self, index: i32) -> i32 {
-        let id = match calls::call_id(index) {
-            Ok(i) => i,
-            Err(e) => return e,
-        };
-        self.end_or_answer("End Call", |v| v.end(id, TIMEOUT))
+        match calls::call_id(index) {
+            Ok(id) => self.end_call(id),
+            Err(e) => e,
+        }
     }
 
-    fn end_or_answer(
+    /// End Call; the call leaves the list once the modem accepted it.
+    fn end_call(&mut self, id: u8) -> i32 {
+        let e = self.voice_request("End Call", |v| v.end(id, TIMEOUT));
+        if e == error::NONE && self.calls.remove(id) {
+            self.cb.call_state_changed();
+        }
+        e
+    }
+
+    /// One Voice request, then the indications that arrived during it
+    /// (the service loop only sees a socket with something left to read).
+    fn voice_request(
         &mut self,
         what: &str,
         f: impl FnOnce(&mut voice::Voice<T>) -> Result<(), qmi::Error>,
     ) -> i32 {
-        match self.voice().map(f) {
+        let r = self.voice().map(f);
+        self.drain();
+        match r {
             Ok(Ok(())) => error::NONE,
             Ok(Err(e)) => {
                 warn!("Voice {what}: {e}");
@@ -1582,26 +1615,41 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
-    /// Reads the call list from the modem into the table; a failure
-    /// leaves the last list.
-    fn refresh_calls(&mut self) {
-        match self.voice().map(|v| v.all_call_info(TIMEOUT)) {
-            Ok(Ok(i)) => {
-                self.calls.update(&i);
+    /// Reads the call list from the modem into the table
+    /// (`callStateChanged` if it changed). A refusal that means "no call"
+    /// is an empty list; any other failure leaves the last list.
+    fn refresh_calls(&mut self) -> Result<(), qmi::Error> {
+        let Ok(v) = self.voice() else {
+            return Err(qmi::Error::ServiceGone);
+        };
+        let r = v.all_call_info(TIMEOUT);
+        // Before the answer is applied: what is queued is older than it.
+        self.drain();
+        let i = match r {
+            Ok(i) => i,
+            Err(e) if means_no_calls(&e) => voice::AllCallInfo::default(),
+            Err(e) => {
+                warn!("Voice Get All Call Info: {e}");
+                return Err(e);
             }
-            Ok(Err(e)) => warn!("Voice Get All Call Info: {e}"),
-            Err(_) => {}
-        }
+        };
+        self.update_calls(&i);
+        Ok(())
     }
 
-    /// `getCurrentCalls`: the modem's list. If the modem refuses (some
-    /// answer an error when there is no call, to check on the phone), the
-    /// last list seen answers instead.
+    /// `getCurrentCalls`: the modem's list. If the modem answers but
+    /// refuses, the list its All Call Status indications keep (less the
+    /// calls ended since) stands in. Without those, or without an answer,
+    /// the last list may hold a call that is over, so the error is
+    /// returned and Android asks again.
     pub fn current_calls(&mut self) -> (i32, Vec<calls::Call>) {
-        if let Err(e) = self.voice() {
-            return (e, Vec::new());
+        if let Err(e) = self.refresh_calls() {
+            let tracked = matches!(e, qmi::Error::Qmi(_))
+                && (self.call_indications || self.calls.calls().is_empty());
+            if !tracked {
+                return (radio_error_of(&e), Vec::new());
+            }
         }
-        self.refresh_calls();
         (error::NONE, self.calls.calls().to_vec())
     }
 
@@ -1619,9 +1667,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         if !calls::is_dtmf_digit(d) {
             return error::INVALID_ARGUMENTS;
         }
-        self.refresh_calls();
+        let _ = self.refresh_calls(); // else the last list
         match self.dtmf_call() {
-            Ok(id) => self.end_or_answer("Start Continuous DTMF", |v| v.start_dtmf(id, d, TIMEOUT)),
+            Ok(id) => self.voice_request("Start Continuous DTMF", |v| v.start_dtmf(id, d, TIMEOUT)),
             Err(e) => e,
         }
     }
@@ -1629,7 +1677,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// `stopDtmf`.
     pub fn stop_dtmf(&mut self) -> i32 {
         match self.dtmf_call() {
-            Ok(id) => self.end_or_answer("Stop Continuous DTMF", |v| v.stop_dtmf(id, TIMEOUT)),
+            Ok(id) => self.voice_request("Stop Continuous DTMF", |v| v.stop_dtmf(id, TIMEOUT)),
             Err(e) => e,
         }
     }
@@ -1640,9 +1688,9 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         if digits.is_empty() || !digits.chars().all(calls::is_dtmf_digit) {
             return error::INVALID_ARGUMENTS;
         }
-        self.refresh_calls();
+        let _ = self.refresh_calls(); // else the last list
         match self.dtmf_call() {
-            Ok(id) => self.end_or_answer("Burst DTMF", |v| v.burst_dtmf(id, digits, TIMEOUT)),
+            Ok(id) => self.voice_request("Burst DTMF", |v| v.burst_dtmf(id, digits, TIMEOUT)),
             Err(e) => e,
         }
     }
@@ -3584,6 +3632,139 @@ mod tests {
         r.detach();
         assert_eq!(r.callbacks().log().last(), Some(&Cb::CallState));
         assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
+    }
+
+    /// Indications that arrive while a Voice request waits are applied with
+    /// it, not left queued until the socket is readable again.
+    #[test]
+    fn indications_during_voice_requests_are_delivered() {
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(voice::msg::DIAL_CALL, ok(&[0x10, 1, 0, 1]));
+        m.voice.reply(voice::msg::END_CALL, ok(&[0x10, 1, 0, 1]));
+        m.voice
+            .reply(voice::msg::START_CONT_DTMF, ok(&[0x10, 1, 0, 1]));
+        let mut r = m.radio();
+        let status = |st: u8| {
+            m.voice.indicate(
+                voice::msg::ALL_CALL_STATUS,
+                &call_ind(&[(1, st, MO, "0201234567")]),
+            )
+        };
+        let list = |st: u8| {
+            m.voice.reply(
+                voice::msg::GET_ALL_CALL_INFO,
+                ok(&call_list(&[(1, st, MO, "0201234567")])),
+            )
+        };
+
+        // Dial: the first status comes before the response.
+        r.callbacks().clear();
+        status(cs::ORIGINATION);
+        assert_eq!(r.dial("0201234567", 0), error::NONE);
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+
+        // The list read by getCurrentCalls is newer than the indication
+        // queued before it, and its change is reported too.
+        r.callbacks().clear();
+        status(cs::ALERTING);
+        list(cs::CONVERSATION);
+        let (e, calls) = r.current_calls();
+        assert_eq!((e, calls[0].state), (error::NONE, 0));
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState; 2]);
+        // No change, no callback.
+        r.callbacks().clear();
+        r.current_calls();
+        assert!(r.callbacks().log().is_empty());
+
+        // The far end hangs up during End Call: reported once.
+        status(cs::END);
+        assert_eq!(r.hangup(1), error::NONE);
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+        r.process(Svc::Voice);
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+    }
+
+    #[test]
+    fn failed_call_list_shows_no_stale_call() {
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(voice::msg::END_CALL, ok(&[0x10, 1, 0, 1]));
+        let mut r = m.radio();
+        let up = call_list(&[(1, cs::CONVERSATION, MO, "123")]);
+        let up_ind = call_ind(&[(1, cs::CONVERSATION, MO, "123")]);
+        let list = |t: Vec<u8>| m.voice.reply(voice::msg::GET_ALL_CALL_INFO, t);
+
+        // The modem refuses the list because there is no call (any more).
+        for code in [error_code::OUT_OF_CALL, error_code::NO_ENTRY] {
+            list(ok(&up));
+            assert_eq!(r.current_calls().1.len(), 1);
+            list(fail(code, &[]));
+            r.callbacks().clear();
+            assert_eq!(r.current_calls(), (error::NONE, vec![]));
+            assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+        }
+
+        // Another refusal: an ended call isn't in the stand-in list, after
+        // End Call...
+        list(ok(&up));
+        r.current_calls();
+        list(fail(error_code::INTERNAL, &[]));
+        assert_eq!(r.current_calls().1.len(), 1);
+        r.callbacks().clear();
+        assert_eq!(r.hangup(1), error::NONE);
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+        assert_eq!(r.current_calls(), (error::NONE, vec![]));
+        // ... or an END indication, even one that came with the refusal.
+        m.voice.indicate(voice::msg::ALL_CALL_STATUS, &up_ind);
+        r.process(Svc::Voice);
+        assert_eq!(r.current_calls().1.len(), 1);
+        m.voice.indicate(
+            voice::msg::ALL_CALL_STATUS,
+            &call_ind(&[(1, cs::END, MO, "123")]),
+        );
+        assert_eq!(r.current_calls(), (error::NONE, vec![]));
+
+        // No answer at all: the error, so that Android asks again.
+        m.voice.indicate(voice::msg::ALL_CALL_STATUS, &up_ind);
+        r.process(Svc::Voice);
+        m.voice.hold(voice::msg::GET_ALL_CALL_INFO);
+        assert_eq!(r.current_calls(), (error::INTERNAL_ERR, vec![]));
+        m.voice.release();
+
+        // No indications: a refusal can't be covered by the last list.
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(
+            voice::msg::INDICATION_REGISTER,
+            fail(error_code::NOT_SUPPORTED, &[]),
+        );
+        m.voice.reply(voice::msg::GET_ALL_CALL_INFO, ok(&up));
+        let mut r = m.radio();
+        m.voice.reply(
+            voice::msg::GET_ALL_CALL_INFO,
+            fail(error_code::INTERNAL, &[]),
+        );
+        assert_eq!(r.current_calls(), (error::MODEM_ERR, vec![]));
+    }
+
+    #[test]
+    fn bad_remote_party_still_rings() {
+        let m = Modem::new();
+        m.no_sim_online();
+        let mut r = m.radio();
+        r.callbacks().clear();
+        let mut t = vec![0x01, 8, 0, 1, 1, cs::INCOMING, 0, MT, 2, 0, 0];
+        t.extend_from_slice(&[0x10, 4, 0, 1, 1, 0, 9]);
+        m.voice.indicate(voice::msg::ALL_CALL_STATUS, &t);
+        r.process(Svc::Voice);
+        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
+        m.voice.reply(voice::msg::ANSWER_CALL, ok(&[0x10, 1, 0, 1]));
+        m.voice.reply(
+            voice::msg::GET_ALL_CALL_INFO,
+            fail(error_code::INTERNAL, &[]),
+        );
+        assert_eq!(r.accept_call(), error::NONE);
     }
 
     #[test]
