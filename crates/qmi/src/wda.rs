@@ -152,4 +152,30 @@ mod tests {
         assert_eq!(r.ul_aggregation, None);
         assert_eq!(sent_payload(&mock, 0), (msg::SET_DATA_FORMAT, want));
     }
+
+    /// The request the radio HAL sends: QMAPv4, 10 packets, 8192 bytes.
+    #[test]
+    fn qmapv4_request_bytes() {
+        let f = DataFormat {
+            link_layer: link_layer::RAW_IP,
+            ul_aggregation: aggregation::QMAPV4,
+            dl_aggregation: aggregation::QMAPV4,
+            dl_max_datagrams: 10,
+            dl_max_size: 8192,
+            endpoint: Endpoint {
+                ep_type: endpoint_type::EMBEDDED,
+                iface: 1,
+            },
+        };
+        let want = [
+            &[0x11, 4, 0, 2, 0, 0, 0][..],
+            &[0x12, 4, 0, 8, 0, 0, 0],
+            &[0x13, 4, 0, 8, 0, 0, 0],
+            &[0x15, 4, 0, 10, 0, 0, 0],
+            &[0x16, 4, 0, 0, 0x20, 0, 0],
+            &[0x17, 8, 0, 4, 0, 0, 0, 1, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(f.encode(), want);
+    }
 }

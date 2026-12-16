@@ -6,7 +6,7 @@
 //!
 //! The sequence follows ModemManager's `mm-bearer-qmi.c` and oFono's
 //! `qmimodem/gprs-context.c`: once per modem start DPM Open Port and WDA
-//! Set Data Format (raw IP, QMAP), then
+//! Set Data Format (raw IP, QMAPv4), then
 //! per family Bind Mux Data Port, Set IP Family, Start Network with the
 //! APN Android hands over, Get Current Settings for the addresses; Stop
 //! Network and closing the client to end it. Android's side is AOSP's
@@ -71,6 +71,13 @@ pub const DEFAULT_EP: Endpoint = Endpoint {
 pub const IPA_AP_TX_PIPE: u32 = 1;
 pub const IPA_AP_RX_PIPE: u32 = 9;
 pub const DEFAULT_DEV: &str = "rmnet_ipa0";
+
+/// Downlink aggregation asked of the modem: at most 10 packets and 8192
+/// bytes, as the stock daemon does. 8192 is also the size of the IPA
+/// driver's receive buffers (`ipa_data-v4.2.c`). Uplink aggregation isn't
+/// asked for: the modem allows 1 packet, and rmnet's default is off.
+pub const DL_MAX_DATAGRAMS: u32 = 10;
+pub const DL_MAX_SIZE: u32 = 8192;
 
 /// Calls at once; mux ids 1..=MAX_CALLS, `rmnet_data{mux - 1}`.
 pub const MAX_CALLS: u8 = 8;
@@ -161,16 +168,28 @@ impl DataConfig {
         }
     }
 
+    /// QMAPv4 both ways: the modem, the IPA pipes and rmnet must use the
+    /// same framing, and the IPA driver's is fixed (see
+    /// [`crate::rmnet::RMNET_FLAGS`]).
     fn data_format(&self) -> wda::DataFormat {
         wda::DataFormat {
             link_layer: wda::link_layer::RAW_IP,
-            ul_aggregation: wda::aggregation::QMAP,
-            dl_aggregation: wda::aggregation::QMAP,
-            dl_max_datagrams: 0,
-            dl_max_size: 0,
+            ul_aggregation: wda::aggregation::QMAPV4,
+            dl_aggregation: wda::aggregation::QMAPV4,
+            dl_max_datagrams: DL_MAX_DATAGRAMS,
+            dl_max_size: DL_MAX_SIZE,
             endpoint: self.ep,
         }
     }
+}
+
+/// Whether the modem settled on the framing asked for; a field it left
+/// out counts as agreed. With another one no packet gets through.
+fn format_agreed(r: &wda::DataFormatResult) -> bool {
+    let is = |v: Option<u32>, want| v.is_none_or(|v| v == want);
+    is(r.link_layer, wda::link_layer::RAW_IP)
+        && is(r.ul_aggregation, wda::aggregation::QMAPV4)
+        && is(r.dl_aggregation, wda::aggregation::QMAPV4)
 }
 
 pub fn ifname(mux: u8) -> String {
@@ -297,6 +316,10 @@ impl<T: Transport> DataSetup<T> {
             let w = lock(&self.platform).wda();
             let r = w.and_then(|mut w| w.set_data_format(&fmt, TIMEOUT));
             match r {
+                Ok(r) if !format_agreed(&r) => {
+                    warn!("WDA: the modem chose another data format: {r:?}");
+                    return out;
+                }
                 Ok(r) => {
                     info!("WDA data format: {r:?}");
                     out.format_done = true;

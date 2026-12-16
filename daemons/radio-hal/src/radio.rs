@@ -4318,17 +4318,17 @@ mod data_tests {
             dpm.last(qmi::dpm::msg::OPEN_PORT).1,
             vec![0x11, 17, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0]
         );
-        // WDA once: raw IP, QMAP both ways, the default endpoint.
+        // WDA once: raw IP, QMAPv4 both ways, the default endpoint.
         let wda = d.wda_svc();
         assert_eq!(wda.sent_ids(), vec![qmi::wda::msg::SET_DATA_FORMAT]);
         assert_eq!(
             wda.last(qmi::wda::msg::SET_DATA_FORMAT).1,
             qmi::wda::DataFormat {
                 link_layer: qmi::wda::link_layer::RAW_IP,
-                ul_aggregation: qmi::wda::aggregation::QMAP,
-                dl_aggregation: qmi::wda::aggregation::QMAP,
-                dl_max_datagrams: 0,
-                dl_max_size: 0,
+                ul_aggregation: qmi::wda::aggregation::QMAPV4,
+                dl_aggregation: qmi::wda::aggregation::QMAPV4,
+                dl_max_datagrams: 10,
+                dl_max_size: 8192,
                 endpoint: DEFAULT_EP,
             }
             .encode()
@@ -4580,6 +4580,20 @@ mod data_tests {
         r.setup_data_call(&profile(protocol::IP));
         assert_eq!(d.dpm_svc().sent_ids().len(), 2);
         assert_eq!(d.wda_svc().sent_ids().len(), 2);
+    }
+
+    #[test]
+    fn another_data_format_is_a_failure() {
+        let (_m, d, mut r) = setup(true);
+        // The modem answers plain QMAP (5) downlink.
+        d.wda_svc().reply(
+            qmi::wda::msg::SET_DATA_FORMAT,
+            ok(&[0x12, 4, 0, 8, 0, 0, 0, 0x13, 4, 0, 5, 0, 0, 0]),
+        );
+        let (e, res) = r.setup_data_call(&profile(protocol::IP));
+        assert_eq!((e, res.cause), (error::NONE, cause::ERROR_UNSPECIFIED));
+        assert!(d.wds.borrow().is_empty());
+        assert!(d.link_ops().is_empty());
     }
 
     /// A refused call doesn't make the next one open the port again.

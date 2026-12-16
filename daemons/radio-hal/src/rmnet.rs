@@ -10,9 +10,12 @@
 //! `IFLA_INFO_DATA`, `IFLA_RMNET_MUX_ID` = 1) and the kernel's rmnet
 //! documentation (`Documentation/networking/device_drivers/cellular/
 //! qualcomm/rmnet.rst`). The modem netdev is the IPA driver's `rmnet_ipa0`
-//! (doha_android#197). Without `IFLA_RMNET_FLAGS` rmnet de-aggregates
-//! ingress MAP frames and adds no checksum offload headers, which matches
-//! the plain QMAP data format the HAL asks WDA for.
+//! (doha_android#197).
+//!
+//! Every link is made with [`RMNET_FLAGS`]: MAPv4 checksum offload both
+//! ways, as the IPA driver programs the pipes (see there). The flags are
+//! the parent's, not the link's: creating a link without them would turn
+//! the offload off for every other link.
 //!
 //! Needs `CAP_NET_ADMIN` and, under SELinux, `netlink_route_socket`
 //! `create bind read write nlmsg_read nlmsg_write`.
@@ -43,7 +46,28 @@ const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_RMNET_MUX_ID: u16 = 1;
+const IFLA_RMNET_FLAGS: u16 = 2;
 const IFF_UP: u32 = 1;
+
+const RMNET_FLAGS_INGRESS_DEAGGREGATION: u32 = 1 << 0;
+const RMNET_FLAGS_INGRESS_MAP_CKSUMV4: u32 = 1 << 2;
+const RMNET_FLAGS_EGRESS_MAP_CKSUMV4: u32 = 1 << 3;
+/// The framing between rmnet and the IPA pipes. The mainline IPA driver
+/// has `.checksum = true` fixed for both modem pipes (`ipa_data-v4.2.c`),
+/// and for IPA versions before 4.5 that is MAPv4 (`ipa_endpoint.c`):
+/// - to the modem, the hardware takes an 8-byte header off every packet:
+///   the 4-byte QMAP header and a 4-byte checksum header
+///   (`ipa_qmap_header_size`). Without EGRESS_MAP_CKSUMV4 rmnet sends only
+///   the first, and the IP header loses its first 4 bytes;
+/// - from the modem, it appends an 8-byte checksum trailer to each packet
+///   (`IPA_CS_OFFLOAD_DL`, `struct rmnet_map_dl_csum_trailer`). Without
+///   INGRESS_MAP_CKSUMV4 rmnet looks for the next packet in the trailer.
+///
+/// ModemManager derives the same flags from the driver's `rx_offload` and
+/// `tx_offload` ("MAPv4"); stock uses the same value, 0x0d.
+pub const RMNET_FLAGS: u32 = RMNET_FLAGS_INGRESS_DEAGGREGATION
+    | RMNET_FLAGS_INGRESS_MAP_CKSUMV4
+    | RMNET_FLAGS_EGRESS_MAP_CKSUMV4;
 const NLMSG_HDRLEN: usize = 16;
 const IFINFOMSG_LEN: usize = 16;
 
@@ -121,6 +145,9 @@ pub fn create_msg(seq: u32, name: &str, parent: u32, mux_id: u8) -> Vec<u8> {
     m.attr_str(IFLA_INFO_KIND, "rmnet");
     let data = m.begin_nest(IFLA_INFO_DATA);
     m.attr(IFLA_RMNET_MUX_ID, &u16::from(mux_id).to_ne_bytes());
+    // struct ifla_rmnet_flags { flags, mask }
+    let flags = [RMNET_FLAGS.to_ne_bytes(), RMNET_FLAGS.to_ne_bytes()].concat();
+    m.attr(IFLA_RMNET_FLAGS, &flags);
     m.end_nest(data).end_nest(li);
     m.finish()
 }
@@ -327,7 +354,7 @@ mod tests {
     fn create_message() {
         let m = create_msg(7, "rmnet_data0", 9, 1);
         let mut want = Vec::new();
-        want.extend_from_slice(&ne32(84));
+        want.extend_from_slice(&ne32(96));
         want.extend_from_slice(&ne16(RTM_NEWLINK));
         want.extend_from_slice(&ne16(0x605)); // REQUEST|ACK|EXCL|CREATE
         want.extend_from_slice(&ne32(7));
@@ -344,18 +371,23 @@ mod tests {
         want.extend_from_slice(&ne16(16));
         want.extend_from_slice(&ne16(3));
         want.extend_from_slice(b"rmnet_data0\0");
-        // IFLA_LINKINFO { KIND "rmnet\0" (pad 2), DATA { MUX_ID 1 (pad 2) } }
-        want.extend_from_slice(&ne16(28));
+        // IFLA_LINKINFO { KIND "rmnet\0" (pad 2), DATA { MUX_ID 1 (pad 2),
+        // FLAGS { 0x0d, mask 0x0d } } }
+        want.extend_from_slice(&ne16(40));
         want.extend_from_slice(&ne16(18));
         want.extend_from_slice(&ne16(10));
         want.extend_from_slice(&ne16(1));
         want.extend_from_slice(b"rmnet\0\0\0");
-        want.extend_from_slice(&ne16(12));
+        want.extend_from_slice(&ne16(24));
         want.extend_from_slice(&ne16(2));
         want.extend_from_slice(&ne16(6));
         want.extend_from_slice(&ne16(1));
         want.extend_from_slice(&ne16(1));
         want.extend_from_slice(&[0, 0]);
+        want.extend_from_slice(&ne16(12));
+        want.extend_from_slice(&ne16(2));
+        want.extend_from_slice(&ne32(0x0d));
+        want.extend_from_slice(&ne32(0x0d));
         assert_eq!(m, want);
     }
 

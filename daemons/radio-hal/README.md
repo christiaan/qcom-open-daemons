@@ -108,8 +108,9 @@ Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
 
 1. Once per modem start: DPM Open Port (data endpoint, modem RX pipe 1,
    TX pipe 9: the IPA v4.2 AP<->modem pipes), without which WDA fails with
-   QMI error 70; then WDA Set Data Format: raw IP, QMAP (v1) uplink
-   and downlink, on the data endpoint.
+   QMI error 70; then WDA Set Data Format: raw IP, QMAPv4 uplink
+   and downlink, at most 10 packets or 8192 bytes per downlink block, on
+   the data endpoint. If the modem picks another framing the call fails.
 2. A free mux id 1..8 (`rmnet_data<mux-1>`); per IP family of the
    profile (`IP`, `IPV6`, `IPV4V6` = one call each, as ModemManager
    does; roaming uses `roamingProtocol`; PPP and non-IP fail with their
@@ -118,6 +119,7 @@ Sequence per call (ModemManager's `mm-bearer-qmi.c`, oFono's
    name and password from the profile; 45 s), Get Current Settings
    (addresses, gateways, DNS, P-CSCF, MTU, IP family).
 3. `ip link add link rmnet_ipa0 name rmnet_dataN type rmnet mux_id N+1`
+   with flags 0x0d (de-aggregation, MAPv4 checksum offload both ways)
    over rtnetlink (`src/rmnet.rs`; an old link of that name is
    replaced), parent and link up.
 4. `SetupDataCallResult`: cid = mux id, ifname, `a.b.c.d/len` from the
@@ -146,13 +148,25 @@ a call is up):
 | `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for DPM, WDA and Bind Mux Data Port (4 = EMBEDDED). `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121); the modem accepts it on mainline too |
 | `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
 
-Untested on the phone: whether doha's modem accepts plain QMAP without checksum offload (rmnet
-then needs no `IFLA_RMNET_FLAGS` beyond ingress de-aggregation, its
-default), whether Packet Service Status reaches a client that registered
+Untested on the phone: whether packets flow with QMAPv4 (below), whether Packet Service Status reaches a client that registered
 for nothing (ModemManager relies on that), and the initial attach APN
 (the modem attaches with its own default profile; writing Android's to
 the modem with WDS Modify Profile would change its stored profiles for
 good, so it is only kept).
+
+**Framing.** Modem, IPA and rmnet must agree, and the IPA driver's side is
+fixed: checksum offload on for both modem pipes, MAPv4 on IPA v4.2 (the
+driver's `feature/rx_offload` and `tx_offload` say so). Uplink, the IPA
+removes 8 bytes before each packet (QMAP and checksum header); downlink, it
+appends an 8-byte checksum trailer. With plain QMAP, as in the first test
+(p1219c), rmnet wrote a 4-byte header, so the IPA took the first 4 bytes of
+the IP header too and the network got nothing it could answer. That fits
+the 84 packets out and 0 in, also on `rmnet_ipa0` itself, but that it is
+the only cause needs the phone. The 10 TX drops on `rmnet_ipa0` were not
+from the call: `rmnet_data0` sent 84 packets and `rmnet_ipa0` passed on 84.
+The driver drops what isn't QMAP, and the kernel's own IPv6 start-up
+packets (router solicitations, MLD) of `rmnet_ipa0` aren't. They are
+harmless.
 
 Logs: APN names, mux ids, families, causes and MTUs at info level; IP
 addresses at debug level only; user names and passwords never (they are
