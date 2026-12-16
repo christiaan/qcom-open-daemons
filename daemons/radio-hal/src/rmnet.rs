@@ -28,6 +28,11 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::time::Duration;
+
+/// How long a netlink request may wait for its answer. The kernel answers
+/// at once; this only ends a request the kernel never answers.
+pub const RECV_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Creates and deletes rmnet links. The netlink implementation is
 /// [`Rtnl`]; tests use a recorder.
@@ -323,11 +328,24 @@ pub use sys::Rtnl;
 mod sys {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Instant;
+
+    fn timed_out() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "no answer from netlink in time")
+    }
+
+    /// What a failed `recv` means: `SO_RCVTIMEO` shows as `EAGAIN`.
+    pub(super) fn recv_error(e: io::Error) -> io::Error {
+        match e.raw_os_error() {
+            Some(libc::EAGAIN) => timed_out(),
+            _ => e,
+        }
+    }
 
     /// [`Links`] over a `NETLINK_ROUTE` socket, opened at first use.
     #[derive(Default)]
     pub struct Rtnl {
-        fd: Option<OwnedFd>,
+        pub(super) fd: Option<OwnedFd>,
         seq: u32,
     }
 
@@ -349,12 +367,15 @@ mod sys {
             }
             // SAFETY: a new descriptor nobody else owns.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            // The radio's and the platform's locks are held around these
+            // requests: a kernel that never answers must not block them
+            // for good. Without the timeout there is no socket.
             let tv = libc::timeval {
-                tv_sec: 2,
+                tv_sec: RECV_TIMEOUT.as_secs() as _,
                 tv_usec: 0,
             };
             // SAFETY: valid fd and option value of the right size.
-            unsafe {
+            let r = unsafe {
                 libc::setsockopt(
                     fd,
                     libc::SOL_SOCKET,
@@ -363,6 +384,9 @@ mod sys {
                     std::mem::size_of::<libc::timeval>() as libc::socklen_t,
                 )
             };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
             self.fd = Some(owned);
             Ok(fd)
         }
@@ -391,12 +415,18 @@ mod sys {
                 return Err(io::Error::last_os_error());
             }
             let mut buf = vec![0u8; 16384];
+            // The socket's timeout is per recv; messages that aren't the
+            // answer must not keep this going past one timeout in all.
+            let deadline = Instant::now() + RECV_TIMEOUT;
             loop {
                 // SAFETY: valid buffer of buf.len() bytes.
                 let n =
                     unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
                 if n < 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(recv_error(io::Error::last_os_error()));
+                }
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
                 }
                 if let Some(r) = parse_reply(&buf[..n as usize], seq) {
                     return Ok(r);
@@ -412,7 +442,7 @@ mod sys {
         }
 
         /// The ifindex and MTU of `name`.
-        fn link(&mut self, name: &str) -> io::Result<(u32, u32)> {
+        pub(super) fn link(&mut self, name: &str) -> io::Result<(u32, u32)> {
             match self.request(|s| get_msg(s, name))? {
                 Reply::Link {
                     index,
@@ -681,6 +711,40 @@ mod tests {
             })
         );
         assert_eq!(parse_reply(&[1, 2, 3], 7), None);
+    }
+
+    /// The netlink socket has a receive timeout, and one ends as a
+    /// `TimedOut` error; a GETLINK works without privileges.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn netlink_socket_has_a_timeout() {
+        use std::os::fd::AsRawFd;
+        let mut l = Rtnl::default();
+        let (index, mtu) = l.link("lo").unwrap();
+        assert!(index > 0 && mtu > 0);
+        let fd = l.fd.as_ref().unwrap().as_raw_fd();
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        // SAFETY: valid fd, and a buffer of the size passed in `len`.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &mut tv as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(r, 0);
+        assert_eq!(tv.tv_sec as u64, RECV_TIMEOUT.as_secs());
+        // What `recv` gives when the timeout passes.
+        let e = sys::recv_error(io::Error::from_raw_os_error(libc::EAGAIN));
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let e = sys::recv_error(io::Error::from_raw_os_error(libc::ENOBUFS));
+        assert_eq!(e.raw_os_error(), Some(libc::ENOBUFS));
     }
 
     /// [`Rtnl`] against the kernel's own rmnet driver, in a network
