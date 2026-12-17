@@ -8,3 +8,9 @@ service vendor.radio-hal-open /vendor/bin/hw/radio-hal-open
     user radio
     group radio
     capabilities NET_ADMIN
+
+# Setup is finished: from now on the service takes what Android reports of
+# the mobile data switch as someone's choice. Copied because SELinux lets
+# vendor_init read the system's property, but no other vendor domain.
+on property:persist.sys.device_provisioned=1
+    setprop vendor.radio.open.setup_finished 1

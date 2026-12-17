@@ -109,10 +109,12 @@ or netlink request, unless all of this holds (`Data::gate`):
    Before setup is finished Android can even report on, off, on after a
    single `svc data enable`: the new setting, then the provisioning value
    at its next report, then the setting when setup ends. So reports don't
-   count until `persist.sys.device_provisioned` is `1` (system_server sets
-   it when setup is finished; unset or unreadable counts as not finished,
-   so the service's SELinux domain needs `get_prop` on `provisioned_prop`).
-   From then on Android's own reports change at most once per SIM load.
+   count until `vendor.radio.open.setup_finished` is `1`; unset or unreadable
+   counts as not finished. `radio-hal-open.rc` copies it from
+   `persist.sys.device_provisioned`, which system_server sets when setup is
+   finished and which SELinux hides from vendor services. The product's
+   policy must let `vendor_init` set the copy and the service read it. From
+   then on Android's own reports change at most once per SIM load.
 
    What was seen is forgotten when the SIM is removed, replaced, unreadable
    or loaded again, at a modem restart, and when Android's phone process or

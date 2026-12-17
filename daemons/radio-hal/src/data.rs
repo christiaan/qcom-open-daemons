@@ -58,9 +58,11 @@ pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
 /// [`sim_id`] of the SIM the mobile data switch was last turned on for;
 /// written by this service.
 pub const SIM_PROP: &str = "persist.vendor.radio.open.data_sim";
-/// `1` once Android's setup is finished: system_server sets it from
-/// `device_provisioned`, for good (until `/data` is wiped).
-pub const PROVISIONED_PROP: &str = "persist.sys.device_provisioned";
+/// `1` once Android's setup is finished. radio-hal-open.rc copies it from
+/// `persist.sys.device_provisioned`, which system_server sets from
+/// `device_provisioned`, for good (until `/data` is wiped); SELinux keeps
+/// vendor services from reading that one.
+pub const PROVISIONED_PROP: &str = "vendor.radio.open.setup_finished";
 /// How often the gate is looked at while a call is up. Also the time
 /// Android gets to end its calls itself after the switch went off.
 pub const GATE_POLL: Duration = Duration::from_secs(2);
