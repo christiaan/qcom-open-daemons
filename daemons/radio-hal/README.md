@@ -97,8 +97,14 @@ or netlink request, unless all of this holds (`Data::gate`):
    service crash data works again for that SIM only. With another SIM the
    switch has to be seen on, then off, then on, all with that SIM in: if
    it shows on, turn it off and on; if it was off (also after a wipe),
-   turn it on, off and on. The same holds after an update from a version
-   without this.
+   turn it on, off and on. If it was already on when setup ended, that on
+   may have been reported too early to count, and it takes off, on, off, on.
+   The same holds after an update from a version without this.
+
+   The stored value is not a secret: with the issuer known, trying the
+   possible ICCIDs leaves a short list, and it shows that two reports come from
+   the same SIM. Remove `persist.vendor.radio.open.data_sim` from a bug
+   report (`getprop` output) before sharing it.
 
    Off then on isn't enough, because Android reports that by itself too:
    at the end of the setup wizard (until then it reports
@@ -125,14 +131,16 @@ or netlink request, unless all of this holds (`Data::gate`):
 4. The modem confirmed UIM Register Events for card status changes, and
    the card status was read after that; otherwise a SIM swap would go
    unnoticed. A failure, timeout or smaller mask is logged and tried again
-   after 1, 2, 4, 8, 16 and then every 30 s, ten times; after that data
-   stays off until the modem restarts.
+   after 1, 2, 4, 8, 16 and then every 30 s, ten times, each counted from
+   the end of the last try; after that every 10 minutes the phone is awake.
+   A card status indication then starts the quick retries again.
 
 The ICCID is read at every card status and again at the start of each
 `setupDataCall`. While such a read is under way no network is started, also
 not by a setup that was already running. If the ICCID can't be read, data
 is off and the read is tried again at the same intervals, ten times, then
-at the next card status. The waits don't wake the phone from suspend.
+at the next card status, and once at each `setupDataCall` that only lacks the
+ICCID. The waits don't wake the phone from suspend.
 
 A refusal is logged once per reason (`setupDataCall refused: ...`). The
 answer is `RadioError` `NONE` with cause `DATA_SETTINGS_DISABLED`: for any
@@ -142,7 +150,7 @@ turned on later. For refusals that can end without the switch (the
 property, no ICCID or card events yet, Android hasn't reported the switch)
 the suggested retry time is 10 s. For the others it is -1, Android's own
 rules, because a time would also hold back the attempt Android makes when the switch goes on.
-It is -1 too once the retries for the ICCID or the card events have ended.
+It is -1 too once the quick retries for the ICCID or the card events have ended.
 
 Calls that are up when the gate closes are ended (Stop Network, link
 deleted, `dataCallListChanged`): at once after the SIM is removed, within
@@ -201,7 +209,7 @@ while a call is up):
 | Property | Default | |
 |---|---|---|
 | `persist.vendor.radio.open.data` | unset (off) | `1`: the mobile data switch decides; anything else: no data calls |
-| `persist.vendor.radio.open.data_sim` | unset | written by the service: the SIM the switch was turned on for |
+| `persist.vendor.radio.open.data_sim` | unset | written by the service: the SIM the switch was turned on for (remove it from shared bug reports) |
 | `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for DPM, WDA and Bind Mux Data Port (4 = EMBEDDED). `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121); the modem accepts it on mainline too |
 | `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
 

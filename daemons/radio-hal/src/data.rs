@@ -170,7 +170,7 @@ impl fmt::Display for Closed {
             Closed::SwitchOff => f.write_str("the mobile data switch is off"),
             Closed::NoSim => f.write_str("no SIM, or its ICCID is not read yet"),
             Closed::OtherSim => f.write_str(
-                "the mobile data switch was not turned on for this SIM; turn it off and on again",
+                "the mobile data switch was not turned on for this SIM; turn it off and on again (twice if once isn't enough)",
             ),
             Closed::NoCardEvents => f.write_str(
                 "the modem doesn't report card events (yet), a SIM swap would be missed",
@@ -199,7 +199,8 @@ impl fmt::Display for Closed {
 /// After it Android's own reports change at most once per SIM load, when
 /// the subscription becomes known. Anything that starts another such round
 /// clears this ([`Data::forget_choice`]). For a new SIM someone may have to
-/// turn the switch off and on once more; the alternative is data nobody
+/// turn the switch off and on once more, or twice if it shows on but that was
+/// only reported before setup was finished; the alternative is data nobody
 /// asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Choice {
@@ -236,8 +237,10 @@ pub fn gate_failure(why: Closed) -> DataCallResult {
     }
 }
 
-/// Tells SIMs apart without storing the ICCID: 32 bits of FNV-1a, too
-/// short to get the number back.
+/// Tells SIMs apart without storing the ICCID itself: 32 bits of FNV-1a.
+/// Not a secret: ICCIDs have few unknown digits once the issuer is known, so
+/// trying them all leaves a short list, and equal values mean the same SIM.
+/// Remove [`SIM_PROP`] from bug reports before sharing them.
 pub fn sim_id(iccid: &str) -> String {
     let h = iccid.bytes().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)

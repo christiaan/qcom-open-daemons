@@ -289,6 +289,11 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
 /// The wait between Get Operating Mode polls while the mode is transient.
 const MODE_POLL: Duration = Duration::from_secs(1);
 
+/// How often the card events are asked for once [`modem::retry_delay`]'s
+/// retries have failed. Counted on a clock that stands still in suspend, so it
+/// doesn't wake the phone.
+const CARD_EVENTS_SLOW_RETRY: Duration = Duration::from_secs(600);
+
 /// The usage setting to set at attach from the value of the property
 /// `persist.vendor.radio.open.usage` (`""` when unset): `data` (the
 /// default) or `voice`; `modem` leaves the modem's own setting.
@@ -739,7 +744,13 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     continue;
                 }
                 match Event::from_indication(s.number(), &m) {
-                    Ok(Some(e)) => self.apply(e),
+                    Ok(Some(e)) => {
+                        let card = matches!(e, Event::CardStatus(_));
+                        self.apply(e);
+                        if card {
+                            self.card_indicated();
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) => warn!("{s:?} indication {:#06x}: {e}", m.msg_id()),
                 }
@@ -1125,7 +1136,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             return;
         }
         let attempt = self.iccid_failures;
-        self.iccid_failures += 1;
+        self.iccid_failures = attempt.saturating_add(1);
         match modem::retry_delay(attempt) {
             Some(d) => {
                 self.iccid_retry = Some(Retry {
@@ -1133,24 +1144,48 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     at: Instant::now() + d,
                 })
             }
-            None => warn!(
-                "the SIM can't be identified after {attempt} retries: no mobile data until its next card status"
+            // Later ones are setupDataCall's.
+            None if attempt == modem::POWER_RETRIES => warn!(
+                "the SIM can't be identified after {attempt} retries: next at its card status or a setupDataCall"
             ),
+            None => {}
         }
     }
 
+    /// Plans the next try for card events: soon, and after
+    /// [`modem::retry_delay`]'s retries every [`CARD_EVENTS_SLOW_RETRY`].
     fn schedule_card_events_retry(&mut self, attempt: u32, from: Instant) {
-        match modem::retry_delay(attempt) {
-            Some(d) => {
-                self.card_events_retry = Some(Retry {
-                    attempt,
-                    at: from + d,
-                })
-            }
-            None => warn!(
-                "no card events after {attempt} retries: no mobile data until the modem restarts"
-            ),
+        if attempt == modem::POWER_RETRIES {
+            warn!(
+                "no card events after {attempt} retries: no mobile data; asking every {} minutes, and at a card status",
+                CARD_EVENTS_SLOW_RETRY.as_secs() / 60
+            );
         }
+        self.card_events_retry = Some(Retry {
+            attempt,
+            at: from + modem::retry_delay(attempt).unwrap_or(CARD_EVENTS_SLOW_RETRY),
+        });
+    }
+
+    /// A card status indication came. If the card events were only asked for
+    /// slowly, the quick retries start over: the modem may confirm them now.
+    /// Not at once, so that a modem which answers each request with an
+    /// indication isn't asked in a loop.
+    fn card_indicated(&mut self) {
+        if self
+            .card_events_retry
+            .is_some_and(|r| r.attempt >= modem::POWER_RETRIES)
+        {
+            self.schedule_card_events_retry(0, Instant::now());
+        }
+    }
+
+    /// Whether what the gate lacks of the card may come within seconds.
+    fn card_retry_soon(&self) -> bool {
+        self.iccid_retry.is_some()
+            || self
+                .card_events_retry
+                .is_some_and(|r| r.attempt < modem::POWER_RETRIES)
     }
 
     /// When [`Radio::retry_card`] is due next, if at all.
@@ -1178,7 +1213,11 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                     self.card_events = true;
                     self.data.gate_logged = None;
                 }
-                None => self.schedule_card_events_retry(r.attempt + 1, now),
+                // From now, not `now`: the requests may have taken longer
+                // than the wait.
+                None => {
+                    self.schedule_card_events_retry(r.attempt.saturating_add(1), Instant::now())
+                }
             }
             self.drain();
         }
@@ -2325,8 +2364,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
         let mut r = dat::gate_failure(why);
         let sim = matches!(why, Closed::NoSim | Closed::NoCardEvents);
-        if sim && self.card_seen() && self.card_retry_due().is_none() {
-            // Given up: no reason to ask every few seconds for good.
+        if sim && self.card_seen() && !self.card_retry_soon() {
+            // No reason to ask every few seconds for good.
             r.suggested_retry_ms = -1;
         }
         r
@@ -2370,7 +2409,13 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
         }
         if let Err(why) = self.data_gate() {
-            return Err(Box::new((error::NONE, self.gate_refusal(why))));
+            // Only the ICCID is missing and nothing will read it: the read
+            // below does, or a SIM allowed before stays refused until its
+            // next card status.
+            let read = why == Closed::NoSim && self.card_seen() && !self.card_retry_soon();
+            if !read {
+                return Err(Box::new((error::NONE, self.gate_refusal(why))));
+            }
         }
         // The last moment before it can cost money: is it still that SIM?
         self.check_iccid();
@@ -4636,10 +4681,11 @@ mod data_tests {
         assert!(!set_up_is_refused(&mut r));
     }
 
-    /// Runs the card retries until none is planned; how many ran.
+    /// Runs the card retries until none is planned soon; how many ran.
     fn run_card_retries(r: &mut Radio<MockT, Recorder>) -> u32 {
         let mut n = 0;
-        while let Some(at) = r.card_retry_due() {
+        while r.card_retry_soon() {
+            let at = r.card_retry_due().unwrap();
             n += 1;
             assert!(n < 100, "endless");
             r.retry_card(at);
@@ -4648,17 +4694,61 @@ mod data_tests {
     }
 
     #[test]
-    fn card_events_are_not_asked_for_forever() {
-        let (_m, _d, mut r) = without_card_events(Some(fail(3, &[])));
+    fn card_events_are_asked_for_slowly_in_the_end() {
+        let (m, _d, mut r) = without_card_events(Some(fail(3, &[])));
         assert_eq!(run_card_retries(&mut r), modem::POWER_RETRIES);
         let (_, res) = r.setup_data_call(&profile(protocol::IP));
         assert_eq!(
             (res.cause, res.suggested_retry_ms),
             (cause::DATA_SETTINGS_DISABLED, -1)
         );
+        // Slowly, again and again.
+        for _ in 0..3 {
+            let due = r.card_retry_due().unwrap();
+            assert!(due > Instant::now() + CARD_EVENTS_SLOW_RETRY - Duration::from_secs(60));
+            r.retry_card(due);
+        }
+        // A late yes opens the gate.
+        m.uim.reply(uim::msg::REGISTER_EVENTS, ok(&[]));
+        r.retry_card(r.card_retry_due().unwrap());
+        assert_eq!(r.card_retry_due(), None);
+        assert!(!set_up_is_refused(&mut r));
         // A modem restart starts over.
         r.detach();
         assert_eq!(r.card_retry_due(), None);
+    }
+
+    /// A card status indication ends the slow retries: asked again within
+    /// seconds, but a burst of them doesn't put it off.
+    #[test]
+    fn card_status_asks_for_card_events_again() {
+        let (m, _d, mut r) = without_card_events(Some(fail(3, &[])));
+        run_card_retries(&mut r);
+        let n = m.uim.payloads(uim::msg::REGISTER_EVENTS).len();
+        card(&m, &mut r, Some(USIM_READY));
+        let due = r.card_retry_due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(1));
+        card(&m, &mut r, Some(USIM_READY));
+        assert_eq!(r.card_retry_due(), Some(due));
+        assert_eq!(m.uim.payloads(uim::msg::REGISTER_EVENTS).len(), n);
+        m.uim.reply(uim::msg::REGISTER_EVENTS, ok(&[]));
+        r.retry_card(due);
+        assert!(!set_up_is_refused(&mut r));
+    }
+
+    /// The wait counts from the end of the request: one that takes longer
+    /// (a timeout) isn't followed by the next at once.
+    #[test]
+    fn card_events_retry_waits_after_a_slow_request() {
+        let (_m, _d, mut r) = without_card_events(None);
+        let before = Instant::now() - TIMEOUT;
+        r.card_events_retry = Some(Retry {
+            attempt: 0,
+            at: before,
+        });
+        r.retry_card(before);
+        let due = r.card_retry_due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(1));
     }
 
     /// A swap nothing was reported of at all is seen at the next setup.
@@ -4709,17 +4799,41 @@ mod data_tests {
         m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
         card(&m, &mut r, Some(USIM_READY));
         assert_eq!(run_card_retries(&mut r), modem::POWER_RETRIES);
-        // Android asking again doesn't start them again.
+        // Android asking again reads once (twice, as the modem answers an
+        // error), and doesn't start them again.
+        for _ in 0..2 {
+            let n = m.uim.payloads(uim::msg::READ_TRANSPARENT).len();
+            let (_, res) = r.setup_data_call(&profile(protocol::IP));
+            assert_eq!(res.suggested_retry_ms, -1);
+            assert_eq!(m.uim.payloads(uim::msg::READ_TRANSPARENT).len(), n + 2);
+            assert_eq!(r.card_retry_due(), None);
+        }
+        // Not with the switch off.
         let n = m.uim.payloads(uim::msg::READ_TRANSPARENT).len();
-        let (_, res) = r.setup_data_call(&profile(protocol::IP));
-        assert_eq!(res.suggested_retry_ms, -1);
+        r.set_user_data_enabled(false);
+        assert!(set_up_is_refused(&mut r));
         assert_eq!(m.uim.payloads(uim::msg::READ_TRANSPARENT).len(), n);
-        assert_eq!(r.card_retry_due(), None);
         // The next status does; no card, nothing to read.
         card(&m, &mut r, Some(USIM_READY));
         assert!(r.card_retry_due().is_some());
         card(&m, &mut r, None);
         assert_eq!(r.card_retry_due(), None);
+    }
+
+    /// After the last retry, a setup finds the allowed SIM again with one
+    /// read; another SIM stays refused.
+    #[test]
+    fn setup_reads_the_iccid_after_the_last_retry() {
+        for (ef, refused) in [(&SIM_A, false), (&SIM_B, true)] {
+            let (m, _d, mut r) = setup(true);
+            m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+            card(&m, &mut r, Some(USIM_READY));
+            run_card_retries(&mut r);
+            set_iccid(&m, ef);
+            let n = m.uim.payloads(uim::msg::READ_TRANSPARENT).len();
+            assert_eq!(set_up_is_refused(&mut r), refused);
+            assert_eq!(m.uim.payloads(uim::msg::READ_TRANSPARENT).len(), n + 1);
+        }
     }
 
     /// The SIM found by a retry is another one: still refused.
