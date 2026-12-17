@@ -19,7 +19,8 @@ pub enum Event {
     CardStatus(uim::CardStatus),
     /// The result of the EF ICCID read that [`RilState::take_iccid_request`]
     /// asked for, with its token; `None` if the read failed or held no
-    /// ICCID. A result for a card that has since left is dropped.
+    /// ICCID, which forgets the one known. A result for a card that has
+    /// since left is dropped.
     Iccid(CardToken, Option<Sensitive<String>>),
     /// NAS Get Serving System response or Serving System indication.
     /// Ignored while the radio isn't on (see
@@ -150,9 +151,9 @@ pub struct RilState {
     config: Config,
     radio: RadioState,
     card: Option<CardStatus>,
-    /// Bumped each time a card becomes present.
+    /// Bumped each time a card becomes present or turns out to be another.
     card_gen: u32,
-    /// An ICCID read was handed out for the present card.
+    /// An ICCID read was handed out since the last card status.
     iccid_requested: bool,
     /// The last serving system, while the radio is on.
     serving_system: Option<nas::ServingSystem>,
@@ -210,12 +211,15 @@ impl RilState {
                 let was_present = self.card_present();
                 let mut new = sim::card_status(&s, self.config.slot, None);
                 if new.card_state == card::STATE_PRESENT {
+                    // Read again even if a card was in: the status that
+                    // said it left may have been missed.
+                    self.iccid_requested = false;
                     if was_present {
-                        // Same card: the ICCID read earlier still holds.
+                        // Most likely the same card: its ICCID holds until
+                        // the read says otherwise.
                         new.iccid = self.card.as_ref().and_then(|c| c.iccid.clone());
                     } else {
                         self.card_gen = self.card_gen.wrapping_add(1);
-                        self.iccid_requested = false;
                         self.forget_card_names();
                     }
                 } else {
@@ -226,8 +230,14 @@ impl RilState {
             }
             Event::Iccid(token, iccid) => {
                 if token == CardToken(self.card_gen) && self.card_present() {
-                    if let (Some(c), Some(iccid)) = (self.card.as_mut(), iccid) {
-                        c.iccid = Some(iccid);
+                    if let Some(c) = self.card.as_mut() {
+                        let old = std::mem::replace(&mut c.iccid, iccid);
+                        if old.is_some() && c.iccid.is_some() && old != c.iccid {
+                            // Swapped without a status in between.
+                            self.card_gen = self.card_gen.wrapping_add(1);
+                            self.forget_card_names();
+                            self.refresh_registration();
+                        }
                     }
                 }
             }
@@ -441,10 +451,9 @@ impl RilState {
     }
 
     /// Whether the service should read EF ICCID (0x2FE2, transparent, in
-    /// the card's master file) now: a card is present whose ICCID hasn't
-    /// been asked for yet. Hands out each card's read once, so a failed
-    /// read isn't retried in a loop (the card's next insertion asks
-    /// again). Pass the bytes through [`sim::iccid_from_ef`] and apply
+    /// the card's master file) now: a card is present and its ICCID hasn't
+    /// been asked for since the last card status. Hands out one read per
+    /// status, so a failed read isn't retried in a loop. Pass the bytes through [`sim::iccid_from_ef`] and apply
     /// [`Event::Iccid`] with the returned token.
     pub fn take_iccid_request(&mut self) -> Option<CardToken> {
         if !self.card_present() || self.iccid_requested {
@@ -642,8 +651,10 @@ mod tests {
             c.applications[c.gsm_umts_subscription_app_index as usize].app_state,
             app::STATE_READY
         );
-        // The ICCID survives the card status update.
+        // The ICCID survives the card status update, but is read again.
         assert_eq!(c.iccid.as_ref().unwrap().expose(), "8931000000000000001");
+        assert_eq!(s.take_iccid_request(), Some(token));
+        assert_eq!(s.take_iccid_request(), None);
         // Same status again: nothing to tell.
         assert_eq!(
             s.apply(event(service::UIM, &usim(app_state::READY))),
@@ -814,15 +825,65 @@ mod tests {
             s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13]))),
             vec![]
         );
-        // A failed read: no retry loop, and a known ICCID isn't wiped.
+        // A failed read: no retry loop.
         assert_eq!(s.apply(Event::Iccid(second, None)), vec![]);
         assert_eq!(s.take_iccid_request(), None);
         s.apply(Event::Iccid(second, sim::iccid_from_ef(&[0x98, 0x23])));
-        assert_eq!(s.apply(Event::Iccid(second, None)), vec![]);
         assert_eq!(
             s.card_status().unwrap().iccid.as_ref().unwrap().expose(),
             "8932"
         );
+    }
+
+    /// Present to present: the same card in another state, or another card
+    /// whose insertion was all that was seen of the swap.
+    #[test]
+    fn iccid_is_checked_at_every_card_status() {
+        let id = |s: &RilState| {
+            let c = s.card_status().unwrap();
+            c.iccid.as_ref().map(|i| i.expose().clone())
+        };
+        let mut s = RilState::new(Config::default());
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        let first = s.take_iccid_request().unwrap();
+        s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13])));
+
+        // The same card: nothing to tell Android.
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        assert_eq!(s.take_iccid_request(), Some(first));
+        assert_eq!(
+            s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13]))),
+            vec![]
+        );
+        assert_eq!(id(&s).unwrap(), "8931");
+
+        // Another card; its results have another token from then on.
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        let t = s.take_iccid_request().unwrap();
+        assert_eq!(
+            s.apply(Event::Iccid(t, sim::iccid_from_ef(&[0x98, 0x23]))),
+            vec![SimStatusChanged]
+        );
+        assert_eq!(id(&s).unwrap(), "8932");
+        s.apply(Event::Iccid(first, sim::iccid_from_ef(&[0x98, 0x13])));
+        assert_eq!(id(&s).unwrap(), "8932");
+
+        // It can't be read any more: not known to be the same card.
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        let t = s.take_iccid_request().unwrap();
+        assert_eq!(s.apply(Event::Iccid(t, None)), vec![SimStatusChanged]);
+        assert_eq!(id(&s), None);
+
+        // A modem restart forgets the card, and its late results.
+        s.apply(Event::Iccid(t, sim::iccid_from_ef(&[0x98, 0x23])));
+        assert!(id(&s).is_some());
+        s.apply(Event::ModemGone);
+        assert_eq!(s.card_status(), None);
+        s.apply(Event::Iccid(t, sim::iccid_from_ef(&[0x98, 0x23])));
+        assert_eq!(s.card_status(), None);
+        s.apply(event(service::UIM, &usim(app_state::READY)));
+        assert_eq!(id(&s), None);
+        assert_ne!(s.take_iccid_request(), Some(t));
     }
 
     #[test]

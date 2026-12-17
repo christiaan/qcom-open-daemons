@@ -128,9 +128,10 @@ and the binder objects; this crate is its model.
    - when `state.take_iccid_request()` returns a token, read EF ICCID
      (`uim.read_transparent(&card_session, &files::ef_iccid(), 0, 10, t)`
      with `card_session = sim::card_session(slot)`), pass the bytes to `sim::iccid_from_ef` and apply
-     `Event::Iccid(token, iccid)`. Each card gets one read (no retry loop
-     on a failing card); a result for a card that has since been swapped
-     is dropped.
+     `Event::Iccid(token, iccid)`. One read per card status (no retry loop
+     on a failing card), also when a card was in already, as a swap may
+     show up as one status only; a failed read forgets the ICCID, and a
+     result for a card that has since been swapped is dropped.
    - when `state.take_plmn_name_request()` returns a request, send NAS
      Get PLMN Name with its `payload()` and apply `Event::PlmnName(numeric,
      nas::PlmnName::parse(&resp))` (`None` on failure). Asked once per
