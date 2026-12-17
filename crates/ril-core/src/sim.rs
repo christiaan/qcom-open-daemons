@@ -200,8 +200,10 @@ pub fn provisioning_target(qmi: &uim::CardStatus, slot: u8) -> Option<(usize, &u
 }
 
 /// The ICCID digits from the contents of EF ICCID (0x2FE2): BCD with the
-/// two digits of each byte swapped, padded with 0xF. `None` if the file
-/// holds no digits or a nibble other than a digit or the trailing padding.
+/// two digits of each byte swapped, padded with 0xF. Some operators' cards
+/// have hex digits A to E in it; they are kept, as Android does
+/// (`IccUtils.bchToString`). `None` if the file holds no digits, or digits
+/// after the padding.
 pub fn iccid_from_ef(ef: &[u8]) -> Option<Sensitive<String>> {
     let mut s = String::with_capacity(ef.len() * 2);
     let mut padding = false;
@@ -209,6 +211,7 @@ pub fn iccid_from_ef(ef: &[u8]) -> Option<Sensitive<String>> {
         for nibble in [b & 0x0f, b >> 4] {
             match nibble {
                 0..=9 if !padding => s.push(char::from(b'0' + nibble)),
+                0xa..=0xe if !padding => s.push(char::from(b'A' + nibble - 10)),
                 0xf => padding = true,
                 _ => return None,
             }
@@ -628,7 +631,10 @@ pub(crate) mod tests {
         assert_eq!(iccid_from_ef(&[]), None);
         // A digit after the padding, or a non-digit nibble.
         assert_eq!(iccid_from_ef(&[0x98, 0x1f, 0x23]), None);
-        assert_eq!(iccid_from_ef(&[0x9a]), None);
+        assert_eq!(iccid_from_ef(&[0x98, 0xff, 0x2f]), None);
+        // Hex digits; cards that differ only there are told apart.
+        assert_eq!(iccid_from_ef(&[0x98, 0xea]).unwrap().expose(), "89AE");
+        assert_eq!(iccid_from_ef(&[0x98, 0xfb]).unwrap().expose(), "89B");
         let c = card_status(
             &parse(&card_status_msg(
                 MessageType::Indication,

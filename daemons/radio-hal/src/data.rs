@@ -31,6 +31,10 @@
 //!    single SIM phone Android keeps one switch for all SIMs, so a SIM
 //!    put in later would otherwise start using data by itself. Android's
 //!    reports don't say who changed the switch; [`Choice`] tells.
+//! 4. The modem confirmed that it reports card events, so that a swap is
+//!    noticed ([`Closed::NoCardEvents`]).
+//!
+//! At each setup the ICCID is read again first, in case a swap was missed.
 //!
 //! Calls that are up when the gate closes are ended ([`GATE_POLL`]).
 //!
@@ -44,7 +48,7 @@ use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -54,6 +58,9 @@ pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
 /// [`sim_id`] of the SIM the mobile data switch was last turned on for;
 /// written by this service.
 pub const SIM_PROP: &str = "persist.vendor.radio.open.data_sim";
+/// `1` once Android's setup is finished: system_server sets it from
+/// `device_provisioned`, for good (until `/data` is wiped).
+pub const PROVISIONED_PROP: &str = "persist.sys.device_provisioned";
 /// How often the gate is looked at while a call is up. Also the time
 /// Android gets to end its calls itself after the switch went off.
 pub const GATE_POLL: Duration = Duration::from_secs(2);
@@ -134,6 +141,9 @@ pub enum Closed {
     /// The switch was turned on for another SIM (or never with this
     /// service).
     OtherSim,
+    /// The modem hasn't confirmed that it reports card events: this may be
+    /// another SIM than the one read last.
+    NoCardEvents,
 }
 
 impl Closed {
@@ -143,7 +153,9 @@ impl Closed {
     pub fn retry_ms(self) -> i64 {
         match self {
             Closed::SwitchOff | Closed::OtherSim => -1,
-            Closed::Property | Closed::NotTold | Closed::NoSim => GATE_RETRY_MS,
+            Closed::Property | Closed::NotTold | Closed::NoSim | Closed::NoCardEvents => {
+                GATE_RETRY_MS
+            }
         }
     }
 }
@@ -157,6 +169,9 @@ impl fmt::Display for Closed {
             Closed::NoSim => f.write_str("no SIM, or its ICCID is not read yet"),
             Closed::OtherSim => f.write_str(
                 "the mobile data switch was not turned on for this SIM; turn it off and on again",
+            ),
+            Closed::NoCardEvents => f.write_str(
+                "the modem doesn't report card events (yet), a SIM swap would be missed",
             ),
         }
     }
@@ -175,12 +190,15 @@ impl fmt::Display for Closed {
 /// another SIM; and on a phone with a setting per SIM, when the value
 /// before a SIM was loaded isn't the one after it.
 ///
-/// Only on, off, on counts therefore. By itself Android would have to change
-/// its mind twice for that, within one SIM load: a subscription becomes
-/// known once, and the wizard ends once and starts from off. Anything that
-/// starts another such round clears this ([`Data::forget_choice`]). For a
-/// new SIM someone may have to turn the switch off and on once more; the
-/// alternative is data nobody asked for.
+/// Only on, off, on counts therefore, and only what is reported after setup
+/// is finished ([`PROVISIONED_PROP`]). Before that a single `svc data
+/// enable` gives on, off, on: the new setting, then the provisioning value
+/// at the next report (SIM_LOADED, say), then the setting when setup ends.
+/// After it Android's own reports change at most once per SIM load, when
+/// the subscription becomes known. Anything that starts another such round
+/// clears this ([`Data::forget_choice`]). For a new SIM someone may have to
+/// turn the switch off and on once more; the alternative is data nobody
+/// asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Choice {
     /// No on yet.
@@ -487,6 +505,8 @@ pub struct DataSetup<T: Transport> {
     /// [`Data::gate_epoch`] as it is now, to see a closing of the gate
     /// without the radio's lock.
     pub(crate) epoch_now: Arc<AtomicU64>,
+    /// [`Data::sim_unchecked`], likewise.
+    pub(crate) sim_unchecked: Arc<AtomicBool>,
     /// Keeps the mux id reserved while the setup runs.
     pub(crate) guard: MuxGuard,
 }
@@ -670,11 +690,15 @@ impl<T: Transport> DataSetup<T> {
         }
     }
 
-    /// Whether the gate is still open: the property is `1` and
-    /// [`Data::close_gate`] hasn't run since the setup began. Takes only
-    /// the platform's lock (the radio's comes first when both are held).
+    /// Whether the gate is still open: the property is `1`, no check of
+    /// the SIM is under way and [`Data::close_gate`] hasn't run since the
+    /// setup began. Takes only the platform's lock (the radio's comes
+    /// first when both are held).
     fn gate_still_open(&self) -> bool {
-        self.epoch_now.load(Ordering::SeqCst) == self.gate_epoch
+        // First: a check that finds another SIM closes the gate before it
+        // ends.
+        !self.sim_unchecked.load(Ordering::SeqCst)
+            && self.epoch_now.load(Ordering::SeqCst) == self.gate_epoch
             && lock(&self.platform).prop(GATE_PROP).as_deref() == Some("1")
     }
 
@@ -777,6 +801,9 @@ pub struct Data<T: Transport> {
     pub sim: Option<String>,
     /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
     pub gate_epoch: Arc<AtomicU64>,
+    /// The card reported something, or a setup began, and its ICCID isn't
+    /// read yet (`RilState::iccid_pending`): it may be another SIM.
+    pub sim_unchecked: Arc<AtomicBool>,
     /// When to look at the gate next; `None`: at once.
     pub gate_next: Option<Instant>,
     /// Calls taken out of `calls` whose teardown has yet to run, without
@@ -801,6 +828,7 @@ impl<T: Transport> Default for Data<T> {
             choice: Choice::default(),
             sim: None,
             gate_epoch: Arc::new(AtomicU64::new(0)),
+            sim_unchecked: Arc::default(),
             gate_next: None,
             ending: Vec::new(),
         }
@@ -849,6 +877,17 @@ impl<T: Transport> Data<T> {
     /// Android reported the switch with `sim` in (`None`: no SIM, or not
     /// known which). Allows data for it if that was someone's choice.
     pub fn switch_report(&mut self, on: bool, sim: Option<String>) {
+        let provisioned = self
+            .platform
+            .as_ref()
+            .and_then(|p| lock(p).prop(PROVISIONED_PROP));
+        if provisioned.as_deref() != Some("1") {
+            if on {
+                info!("switch reported before setup is finished: not taken as a choice");
+            }
+            self.forget_choice();
+            return;
+        }
         let Some(sim) = sim else {
             self.forget_choice();
             return;

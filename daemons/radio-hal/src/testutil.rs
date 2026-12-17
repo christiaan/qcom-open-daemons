@@ -460,6 +460,7 @@ impl DataSim {
         let dpm_svc = MockSvc::new(0x31);
         dpm_svc.reply(dpm::msg::OPEN_PORT, ok(&[]));
         *d.dpm.borrow_mut() = Some(dpm_svc);
+        d.set_prop(crate::data::PROVISIONED_PROP, "1");
         DATA_SIM.with(|s| *s.borrow_mut() = Some(d.clone()));
         d
     }

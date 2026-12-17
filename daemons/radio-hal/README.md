@@ -104,22 +104,43 @@ or netlink request, unless all of this holds (`Data::gate`):
    at the end of the setup wizard (until then it reports
    `device_provisioning_mobile_data`, off by default, then the setting,
    which an earlier SIM may have left on), or on a phone with a setting per
-   SIM when the subscription becomes known. Such a report changes at most
-   once per SIM load, so it never makes on, off, on. What was seen is
-   forgotten when the SIM is removed, replaced, unreadable or loaded
-   again, at a modem restart, and when Android's phone process or this
-   service restarts (`data::Choice`). What this can't tell from someone's
-   choice: settings changed over adb (`device_provisioned`,
-   `device_provisioning_mobile_data`) and apps that may set the switch.
+   SIM when the subscription becomes known.
+
+   Before setup is finished Android can even report on, off, on after a
+   single `svc data enable`: the new setting, then the provisioning value
+   at its next report, then the setting when setup ends. So reports don't
+   count until `persist.sys.device_provisioned` is `1` (system_server sets
+   it when setup is finished; unset or unreadable counts as not finished,
+   so the service's SELinux domain needs `get_prop` on `provisioned_prop`).
+   From then on Android's own reports change at most once per SIM load.
+
+   What was seen is forgotten when the SIM is removed, replaced, unreadable
+   or loaded again, at a modem restart, and when Android's phone process or
+   this service restarts (`data::Choice`). What this can't tell from
+   someone's choice: `device_provisioned` or
+   `device_provisioning_mobile_data` changed over adb after setup was
+   finished once (the property stays `1`), and apps that may set the switch.
+4. The modem confirmed UIM Register Events for card status changes, and
+   the card status was read after that; otherwise a SIM swap would go
+   unnoticed. A failure, timeout or smaller mask is logged and tried again
+   after 1, 2, 4, 8, 16 and then every 30 s, ten times; after that data
+   stays off until the modem restarts.
+
+The ICCID is read at every card status and again at the start of each
+`setupDataCall`. While such a read is under way no network is started, also
+not by a setup that was already running. If the ICCID can't be read, data
+is off and the read is tried again at the same intervals, ten times, then
+at the next card status. The waits don't wake the phone from suspend.
 
 A refusal is logged once per reason (`setupDataCall refused: ...`). The
 answer is `RadioError` `NONE` with cause `DATA_SETTINGS_DISABLED`: for any
 `RadioError` Android assumes `RADIO_NOT_AVAILABLE`, marks the APN as
 permanently failed and skips it from then on, also when the switch is
 turned on later. For refusals that can end without the switch (the
-property, no ICCID yet, Android hasn't reported the switch) the suggested
-retry time is 10 s. For the others it is -1, Android's own rules, because a
-time would also hold back the attempt Android makes when the switch goes on.
+property, no ICCID or card events yet, Android hasn't reported the switch)
+the suggested retry time is 10 s. For the others it is -1, Android's own
+rules, because a time would also hold back the attempt Android makes when the switch goes on.
+It is -1 too once the retries for the ICCID or the card events have ended.
 
 Calls that are up when the gate closes are ended (Stop Network, link
 deleted, `dataCallListChanged`): at once after the SIM is removed, within
