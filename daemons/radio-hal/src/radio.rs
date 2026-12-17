@@ -1798,7 +1798,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             }
         };
         if let Some(t) = ev.transferred {
-            self.on_transferred(&t, ev.sms_on_ims);
+            self.on_transferred(&t, ev.smsc_address.as_ref(), ev.sms_on_ims);
         }
         if let Some(st) = ev.stored {
             self.on_stored(st);
@@ -1826,10 +1826,17 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
-    fn on_transferred(&mut self, t: &wms::TransferredMessage, sms_on_ims: Option<bool>) {
+    fn on_transferred(
+        &mut self,
+        t: &wms::TransferredMessage,
+        smsc: Option<&Sensitive<String>>,
+        sms_on_ims: Option<bool>,
+    ) {
         let wants_ack = t.ack_indicator == wms::ack_indicator::SEND;
         let delivered = if t.format == wms::format::GSM_WCDMA_POINT_TO_POINT {
-            self.forward_mt(t.pdu.expose())
+            // The TPDU alone; the SMSC address is in a TLV of its own.
+            let smsc = smsc.map(|s| s.expose().as_str());
+            self.forward_mt(sms::mt_pdu(smsc, t.pdu.expose()).expose())
         } else {
             // Broadcast, MWI or CDMA: nothing Android takes here; acked
             // so that the network doesn't send it again.
@@ -3318,7 +3325,7 @@ mod tests {
         r.callbacks().clear();
         m.wms.indicate(
             wms::msg::EVENT_REPORT,
-            &transferred(wms::ack_indicator::SEND, 9, 6, &MT_PDU),
+            &transferred(wms::ack_indicator::SEND, 9, 6, &MT_PDU[1..]),
         );
         r.process(Svc::Wms);
         assert_eq!(r.callbacks().log(), vec![Cb::NewSms(MT_PDU.to_vec())]);
@@ -3333,11 +3340,22 @@ mod tests {
         assert_eq!(r.ack_gsm_sms(true, 0), error::NONE);
         assert_eq!(m.wms.payloads(wms::msg::SEND_ACK).len(), 1);
 
+        // With the SMSC's number in TLV 0x15: in front of the TPDU.
+        r.callbacks().clear();
+        let mut ind = transferred(wms::ack_indicator::SEND, 11, 6, &MT_PDU[1..]);
+        ind.extend_from_slice(&[0x15, 4, 0, b'+', b'3', b'1', b'6']);
+        m.wms.indicate(wms::msg::EVENT_REPORT, &ind);
+        r.process(Svc::Wms);
+        let mut want = vec![0x03, 0x91, 0x13, 0xf6];
+        want.extend_from_slice(&MT_PDU[1..]);
+        assert_eq!(r.callbacks().log(), vec![Cb::NewSms(want)]);
+        assert_eq!(r.ack_gsm_sms(true, 0), error::NONE);
+
         // A status report, refused by Android for lack of memory.
         r.callbacks().clear();
         m.wms.indicate(
             wms::msg::EVENT_REPORT,
-            &transferred(wms::ack_indicator::SEND, 10, 6, &SR_PDU),
+            &transferred(wms::ack_indicator::SEND, 10, 6, &SR_PDU[1..]),
         );
         r.process(Svc::Wms);
         assert_eq!(r.callbacks().log(), vec![Cb::StatusReport(SR_PDU.to_vec())]);
@@ -3356,7 +3374,7 @@ mod tests {
         r.callbacks().no_sms.set(true);
         m.wms.indicate(
             wms::msg::EVENT_REPORT,
-            &transferred(wms::ack_indicator::SEND, 3, 6, &MT_PDU),
+            &transferred(wms::ack_indicator::SEND, 3, 6, &MT_PDU[1..]),
         );
         r.process(Svc::Wms);
         // Nacked at once (RP 111, TP 0xFF): the SMSC retries later.
@@ -3372,7 +3390,7 @@ mod tests {
         r.callbacks().clear();
         m.wms.indicate(
             wms::msg::EVENT_REPORT,
-            &transferred(wms::ack_indicator::SEND, 4, wms::format::MWI, &MT_PDU),
+            &transferred(wms::ack_indicator::SEND, 4, wms::format::MWI, &MT_PDU[1..]),
         );
         r.process(Svc::Wms);
         assert!(r.callbacks().log().is_empty());

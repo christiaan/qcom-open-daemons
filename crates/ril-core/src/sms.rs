@@ -15,9 +15,12 @@
 //!   (hex, a length byte first, or empty for the SIM's SMSC) and TPDU
 //!   (hex) become one PDU as TS 27.005 PDU mode, the SMSC first, which
 //!   WMS Raw Send takes in format 6 (GSM/WCDMA point to point).
-//! - MT messages reach Android as WMS gives them: SMSC address first,
-//!   then the TPDU, which is what `newSms`/`newSmsStatusReport` take
-//!   ("The PDU starts with the SMSC address per TS 27.005 (+CMT:)").
+//! - MT messages: `newSms`/`newSmsStatusReport` want the SMSC address
+//!   first, then the TPDU ("The PDU starts with the SMSC address per TS
+//!   27.005 (+CMT:)"). On the transfer route WMS gives the bare TPDU and
+//!   the address in its own TLV (seen on doha, 2026-12-17), so
+//!   [`mt_pdu`] puts them together. A message read from storage is
+//!   passed on as it is, with the address in it (not checked on doha).
 //!   [`mt_kind`] tells an SMS-DELIVER from an SMS-STATUS-REPORT (TS
 //!   23.040 TP-MTI).
 //!
@@ -178,6 +181,31 @@ pub fn send_result(r: &wms::RawSendResponse) -> (i32, SendResult) {
         _ => error::GENERIC_FAILURE,
     };
     (e, res)
+}
+
+/// The PDU Android takes from a transfer-route message: the SMSC address
+/// (TS 24.011 RP address: length, type of address, swapped BCD digits),
+/// then `tpdu`. A missing or odd address becomes a zero length byte
+/// (unknown), so that the message itself is never lost over it.
+pub fn mt_pdu(smsc: Option<&str>, tpdu: &[u8]) -> Sensitive<Vec<u8>> {
+    let s = smsc.unwrap_or("").trim_end_matches('\0');
+    let (toa, digits) = match s.strip_prefix('+') {
+        Some(d) => (0x91, d),
+        None => (0x81, s),
+    };
+    let mut out = Vec::with_capacity(12 + tpdu.len());
+    if (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        out.push(1 + digits.len().div_ceil(2) as u8);
+        out.push(toa);
+        for p in digits.as_bytes().chunks(2) {
+            let high = p.get(1).map_or(0xf, |d| d - b'0');
+            out.push(high << 4 | (p[0] - b'0'));
+        }
+    } else {
+        out.push(0);
+    }
+    out.extend_from_slice(tpdu);
+    Sensitive::new(out)
 }
 
 /// What an MT 3GPP PDU (SMSC address first) is.
@@ -509,5 +537,34 @@ mod tests {
         assert!(fallback_routes()
             .iter()
             .all(|r| r.receipt_action == receipt_action::STORE_AND_NOTIFY));
+    }
+
+    #[test]
+    fn mt_pdu_puts_the_smsc_first() {
+        let tpdu = [0x04, 0x0b, 0x91];
+        assert_eq!(
+            mt_pdu(Some("+31600000001"), &tpdu).expose().as_slice(),
+            [0x07, 0x91, 0x13, 0x06, 0x00, 0x00, 0x00, 0xf1, 0x04, 0x0b, 0x91]
+        );
+        assert_eq!(
+            mt_pdu(Some("1234"), &tpdu).expose().as_slice(),
+            [0x03, 0x81, 0x21, 0x43, 0x04, 0x0b, 0x91]
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("+"),
+            Some("12a"),
+            Some("123456789012345678901"),
+        ] {
+            assert_eq!(
+                mt_pdu(bad, &tpdu).expose().as_slice(),
+                [0x00, 0x04, 0x0b, 0x91]
+            );
+        }
+        assert_eq!(
+            mt_kind(mt_pdu(Some("+316"), &tpdu).expose()),
+            Some(MtKind::Deliver)
+        );
     }
 }
