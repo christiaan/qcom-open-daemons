@@ -15,15 +15,22 @@
 //! puts the addresses and MTU on the link, netd the routes ([`crate::rmnet`]); `dataCallListChanged` reports calls the
 //! network ended.
 //!
-//! **Safety gate**: [`GATE_PROP`] must be `1` for `setupDataCall` to do
-//! anything; otherwise it fails with `REQUEST_NOT_SUPPORTED` before any
-//! QMI or netlink request. Default off. Mobile data is only allowed
-//! on the test phone with a data SIM in (doha_android#229): set the
-//! property by hand for such a test and clear it after.
-//! The property isn't persistent, so a reboot closes the gate. A SIM that
-//! is removed or inserted (a modem restart counts) closes it too, whatever
-//! the property says, until the property has been seen off and is set
-//! again; so does a start of this service with the property already set.
+//! **Gate** ([`Data::gate`]): no call is started, and no QMI or netlink
+//! request is sent for one, unless all of this holds:
+//!
+//! 1. [`GATE_PROP`] is `1`. The image sets it; unset or unreadable is
+//!    closed, and `0` keeps mobile data off across reboots.
+//! 2. Android said (`setUserDataEnabled`) that the mobile data switch is
+//!    on. Android itself lets some requests through with the switch off
+//!    (IMS, XCAP and other APNs the carrier doesn't meter, restricted
+//!    requests, SUPL during an emergency call, emergency APNs, MMS if
+//!    allowed); here they are refused, as any packet may cost money. AIDL
+//!    calls the method informational and says not to block on it: a
+//!    deliberate deviation (doha_android#229).
+//! 3. The switch was turned on with this SIM in ([`SIM_PROP`]). On a
+//!    single SIM phone Android keeps one switch for all SIMs, so a SIM
+//!    put in later would otherwise start using data by itself.
+//!
 //! Calls that are up when the gate closes are ended ([`GATE_POLL`]).
 //!
 //! Privacy: APN user names and passwords are never logged (ril-core keeps
@@ -33,21 +40,25 @@ use crate::rmnet::{LinkSpec, Links};
 use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
 use qmi::{dpm, wda, Transport};
 use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
+use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// `1` lets `setupDataCall` start calls; anything else (the default,
-/// unset) refuses them.
-/// Deliberately not a `persist.` property: permission for one SIM must not
-/// outlive the boot (the former `persist.vendor.radio.open.data` is not
-/// read).
-pub const GATE_PROP: &str = "vendor.radio.open.data";
-/// How often the gate is looked at while a call is up, or while the
-/// property has yet to be seen off after a SIM change.
+/// `1` (set by the image's build.prop) allows calls while Android's switch
+/// is on; anything else, also unset or unreadable, refuses them all.
+pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
+/// [`sim_id`] of the SIM the mobile data switch was last turned on for;
+/// written by this service.
+pub const SIM_PROP: &str = "persist.vendor.radio.open.data_sim";
+/// How often the gate is looked at while a call is up. Also the time
+/// Android gets to end its calls itself after the switch went off.
 pub const GATE_POLL: Duration = Duration::from_secs(2);
+/// The retry time given to Android for a refusal that can end without
+/// Android noticing.
+const GATE_RETRY_MS: i64 = 10_000;
 /// The modem's data endpoint for Bind Mux Data Port and WDA Set Data
 /// Format: `<type>,<interface>` (libqmi `QmiDataEndpointType`; 4 is
 /// EMBEDDED).
@@ -100,10 +111,73 @@ const TIMEOUT: Duration = crate::radio::TIMEOUT;
 /// is [`crate::service::SysData`]; tests use a mock.
 pub trait DataPlatform<T: Transport>: Send {
     fn prop(&self, name: &str) -> Option<String>;
+    /// Sets a property; false if that failed.
+    fn set_prop(&mut self, name: &str, value: &str) -> bool;
     fn wds(&mut self) -> Result<wds::Wds<T>, qmi::Error>;
     fn wda(&mut self) -> Result<wda::Wda<T>, qmi::Error>;
     fn dpm(&mut self) -> Result<dpm::Dpm<T>, qmi::Error>;
     fn links(&mut self) -> &mut dyn Links;
+}
+
+/// Why the gate is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// [`GATE_PROP`] isn't `1`.
+    Property,
+    /// Android hasn't told the state of its switch since the start.
+    NotTold,
+    /// The mobile data switch is off.
+    SwitchOff,
+    /// No SIM, or its ICCID isn't read yet.
+    NoSim,
+    /// The switch was turned on for another SIM (or never with this
+    /// service).
+    OtherSim,
+}
+
+impl Closed {
+    /// `SetupDataCallResult.suggestedRetryTime`. Opening by the switch
+    /// makes Android look at its requests again, so its own retry rules
+    /// (-1) do: a time given here would also hold back that attempt.
+    pub fn retry_ms(self) -> i64 {
+        match self {
+            Closed::SwitchOff | Closed::OtherSim => -1,
+            Closed::Property | Closed::NotTold | Closed::NoSim => GATE_RETRY_MS,
+        }
+    }
+}
+
+impl fmt::Display for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Closed::Property => write!(f, "{GATE_PROP} is not 1 (or can't be read)"),
+            Closed::NotTold => f.write_str("Android hasn't said that mobile data is on"),
+            Closed::SwitchOff => f.write_str("the mobile data switch is off"),
+            Closed::NoSim => f.write_str("no SIM, or its ICCID is not read yet"),
+            Closed::OtherSim => f.write_str(
+                "the mobile data switch was not turned on for this SIM; turn it off and on again",
+            ),
+        }
+    }
+}
+
+/// The answer to a setup the gate refuses: no `RadioError`, because
+/// Android takes any for RADIO_NOT_AVAILABLE, a permanent failure of the
+/// APN that later attempts then skip. This cause isn't permanent.
+pub fn gate_failure(why: Closed) -> DataCallResult {
+    DataCallResult {
+        suggested_retry_ms: why.retry_ms(),
+        ..DataCallResult::failure(cause::DATA_SETTINGS_DISABLED)
+    }
+}
+
+/// Tells SIMs apart without storing the ICCID: 32 bits of FNV-1a, too
+/// short to get the number back.
+pub fn sim_id(iccid: &str) -> String {
+    let h = iccid.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{h:08x}")
 }
 
 pub type Platform<T> = Arc<Mutex<Box<dyn DataPlatform<T>>>>;
@@ -132,6 +206,24 @@ pub fn system_property(name: &str) -> Option<String> {
     {
         let _ = name;
         None
+    }
+}
+
+/// Sets a system property (Android); false if refused.
+pub fn set_system_property(name: &str, value: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) else {
+            return false;
+        };
+        // SAFETY: both are NUL-terminated strings that outlive the call.
+        unsafe { libc::__system_property_set(n.as_ptr(), v.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (name, value);
+        false
     }
 }
 
@@ -629,10 +721,13 @@ pub struct Data<T: Transport> {
     pub profiles: Vec<DataProfile>,
     pub attach_apn: Option<DataProfile>,
     pub allowed: bool,
-    /// The gate's refusal was logged (once until data is allowed again).
-    pub gate_logged: bool,
-    /// Closed whatever the property says, until it is seen off.
-    pub gate_latched: bool,
+    /// The reason of the last refusal, logged once until it changes.
+    pub gate_logged: Option<Closed>,
+    /// `setUserDataEnabled`; `None` until Android calls it.
+    pub user_enabled: Option<bool>,
+    /// [`SIM_PROP`] as set by this process, which counts even if the
+    /// property couldn't be written.
+    pub sim: Option<String>,
     /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
     pub gate_epoch: Arc<AtomicU64>,
     /// When to look at the gate next; `None`: at once.
@@ -654,8 +749,9 @@ impl<T: Transport> Default for Data<T> {
             profiles: Vec::new(),
             attach_apn: None,
             allowed: true,
-            gate_logged: false,
-            gate_latched: false,
+            gate_logged: None,
+            user_enabled: None,
+            sim: None,
             gate_epoch: Arc::new(AtomicU64::new(0)),
             gate_next: None,
             ending: Vec::new(),
@@ -684,30 +780,42 @@ impl<T: Transport> Data<T> {
         self.platform.as_ref().map(|p| DataConfig::read(&**lock(p)))
     }
 
-    /// Whether calls are allowed now: [`GATE_PROP`] is `1`, and was set
-    /// since the gate was last closed. Seeing it off ends the latch.
-    pub fn gate_open(&mut self) -> bool {
-        let set = self.gate_set();
-        if !set {
-            self.gate_latched = false;
+    /// Whether calls are allowed now, with the SIM `sim` ([`sim_id`]) in.
+    pub fn gate(&self, sim: Option<&str>) -> Result<(), Closed> {
+        let prop = |name| self.platform.as_ref().and_then(|p| lock(p).prop(name));
+        if prop(GATE_PROP).as_deref() != Some("1") {
+            return Err(Closed::Property);
         }
-        set && !self.gate_latched
+        match self.user_enabled {
+            None => return Err(Closed::NotTold),
+            Some(false) => return Err(Closed::SwitchOff),
+            Some(true) => {}
+        }
+        let sim = sim.ok_or(Closed::NoSim)?;
+        match self.sim.clone().or_else(|| prop(SIM_PROP)) {
+            Some(s) if s == sim => Ok(()),
+            _ => Err(Closed::OtherSim),
+        }
     }
 
-    /// Closes the gate until the property is set anew: a value set before
-    /// was meant for the SIM that was in then.
-    pub fn close_gate(&mut self) {
-        self.gate_latched = self.gate_set();
+    /// Remembers that the switch was turned on for the SIM `sim`.
+    pub fn allow_sim(&mut self, sim: String) {
+        if let Some(p) = &self.platform {
+            if !lock(p).set_prop(SIM_PROP, &sim) {
+                warn!(
+                    "can't set {SIM_PROP}: mobile data stops at a reboot until switched on again"
+                );
+            }
+        }
+        self.sim = Some(sim);
+    }
+
+    /// The gate closed, or may have: setups under way are dropped, and the
+    /// gate is looked at again at `next` (`None`: at once).
+    pub fn close_gate(&mut self, next: Option<Instant>) {
         self.gate_epoch.fetch_add(1, Ordering::SeqCst);
-        self.gate_next = None;
-        self.gate_logged = false;
-    }
-
-    /// Whether [`GATE_PROP`] is `1`.
-    fn gate_set(&self) -> bool {
-        self.platform
-            .as_ref()
-            .is_some_and(|p| lock(p).prop(GATE_PROP).as_deref() == Some("1"))
+        self.gate_next = next;
+        self.gate_logged = None;
     }
 }
 

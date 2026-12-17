@@ -445,7 +445,7 @@ impl android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioDa
         self.respond(|r| r.r#stopKeepaliveResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
     }
     fn r#setUserDataEnabled(&self, _arg_serial: i32, _arg_enabled: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#setUserDataEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_setUserDataEnabled(_arg_serial, _arg_enabled)
     }
     fn r#setUserDataRoamingEnabled(&self, _arg_serial: i32, _arg_enabled: bool) -> binder::Result<()> {
         self.respond(|r| r.r#setUserDataRoamingEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))

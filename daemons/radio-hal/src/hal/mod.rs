@@ -219,8 +219,8 @@ service!(
 );
 service!(
     /// `IRadioData/slot1`: data calls over WDS and rmnet
-    /// (`crate::data`). `setupDataCall` fails unless the safety property
-    /// `vendor.radio.open.data` is 1.
+    /// (`crate::data`). `setupDataCall` fails while mobile data isn't
+    /// allowed (`crate::data::Data::gate`).
     RadioData,
     dyn data::IRadioDataResponse::IRadioDataResponse
 );

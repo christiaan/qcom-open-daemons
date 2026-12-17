@@ -60,6 +60,7 @@ HANDWRITTEN = {
     "IRadioData": {
         "setResponseFunctions", "setupDataCall", "deactivateDataCall",
         "getDataCallList", "setDataProfile", "setInitialAttachApn", "setDataAllowed",
+        "setUserDataEnabled",
     },
     "IRadioMessaging": {
         "setResponseFunctions", "sendSms", "sendSmsExpectMore",

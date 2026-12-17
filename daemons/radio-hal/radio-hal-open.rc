@@ -1,8 +1,8 @@
 # Clean-room radio HAL: android.hardware.radio.* V5 for slot 1 over QMI on
 # QRTR. QRTR sockets are open to any user (SELinux class qipcrtr_socket);
 # NET_ADMIN is for the rmnet_data* links of mobile data (rtnetlink
-# RTM_NEWLINK/RTM_DELLINK), which stays off unless
-# vendor.radio.open.data is 1 (doha_android#229).
+# RTM_NEWLINK/RTM_DELLINK), which needs persist.vendor.radio.open.data=1
+# from the product and Android's mobile data switch (doha_android#229).
 service vendor.radio-hal-open /vendor/bin/hw/radio-hal-open
     class hal
     user radio

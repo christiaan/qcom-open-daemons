@@ -87,7 +87,7 @@ impl<C: Callbacks + Send> Shared<C> {
     pub fn setup_data_call(&self, profile: &DataProfile) -> (i32, DataCallResult) {
         let s = match self.with(|r| r.begin_setup_data_call(profile)) {
             Ok(s) => s,
-            Err(r) => return crate::radio::refused(r),
+            Err(r) => return *r,
         };
         let out = s.run();
         let (r, ending) = self.with(|r| (r.finish_setup_data_call(out), r.take_ending()));
@@ -299,6 +299,10 @@ pub struct SysData {
 impl DataPlatform<qrtr::Socket> for SysData {
     fn prop(&self, name: &str) -> Option<String> {
         crate::data::system_property(name)
+    }
+
+    fn set_prop(&mut self, name: &str, value: &str) -> bool {
+        crate::data::set_system_property(name, value)
     }
 
     fn wds(&mut self) -> Result<wds::Wds<qrtr::Socket>, qmi::Error> {

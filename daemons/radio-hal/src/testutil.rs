@@ -561,6 +561,12 @@ impl DataPlatform<MockT> for MockPlatform {
         self.props.lock().unwrap().get(name).cloned()
     }
 
+    fn set_prop(&mut self, name: &str, value: &str) -> bool {
+        let mut props = self.props.lock().unwrap();
+        props.insert(name.into(), value.into());
+        true
+    }
+
     fn wds(&mut self) -> Result<wds::Wds<MockT>, qmi::Error> {
         let d = DATA_SIM
             .with(|s| s.borrow().clone())

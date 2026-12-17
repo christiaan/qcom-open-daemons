@@ -633,6 +633,11 @@ impl RadioData {
         let e = self.slot.with(|r| r.set_data_allowed(allow));
         self.respond(|r| r.r#setDataAllowedResponse(&info(serial, e)))
     }
+
+    pub(super) fn h_setUserDataEnabled(&self, serial: i32, enabled: bool) -> binder::Result<()> {
+        let e = self.slot.with(|r| r.set_user_data_enabled(enabled));
+        self.respond(|r| r.r#setUserDataEnabledResponse(&info(serial, e)))
+    }
 }
 
 // ----- IRadioVoice -----
