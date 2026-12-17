@@ -92,12 +92,25 @@ or netlink request, unless all of this holds (`Data::gate`):
    (VoLTE), if it is ever added, needs an exception here.
 3. The switch was turned on with this SIM in. A phone with one SIM slot
    has one switch for every SIM (`GlobalSettingsHelper`), so a SIM put in
-   later would start using data by itself. Turning the switch from off to
-   on stores 32 bits of a hash of the ICCID in
+   later would start using data by itself. Turning the switch on stores 32 bits of a hash of the ICCID in
    `persist.vendor.radio.open.data_sim`; after a reboot, modem restart or
    service crash data works again for that SIM only. With another SIM the
-   switch shows on but has to be turned off and on once. The same holds
-   after an update from a version without this, if the switch was on.
+   switch has to be seen on, then off, then on, all with that SIM in: if
+   it shows on, turn it off and on; if it was off (also after a wipe),
+   turn it on, off and on. The same holds after an update from a version
+   without this.
+
+   Off then on isn't enough, because Android reports that by itself too:
+   at the end of the setup wizard (until then it reports
+   `device_provisioning_mobile_data`, off by default, then the setting,
+   which an earlier SIM may have left on), or on a phone with a setting per
+   SIM when the subscription becomes known. Such a report changes at most
+   once per SIM load, so it never makes on, off, on. What was seen is
+   forgotten when the SIM is removed, replaced, unreadable or loaded
+   again, at a modem restart, and when Android's phone process or this
+   service restarts (`data::Choice`). What this can't tell from someone's
+   choice: settings changed over adb (`device_provisioned`,
+   `device_provisioning_mobile_data`) and apps that may set the switch.
 
 A refusal is logged once per reason (`setupDataCall refused: ...`). The
 answer is `RadioError` `NONE` with cause `DATA_SETTINGS_DISABLED`: for any

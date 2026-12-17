@@ -564,6 +564,7 @@ impl RadioData {
     ) -> binder::Result<()> {
         set(&self.resp, r.clone());
         set(&self.ind.data, i.clone());
+        self.slot.with(|r| r.data_client_connected());
         Ok(())
     }
 

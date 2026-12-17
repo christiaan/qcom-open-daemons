@@ -29,7 +29,8 @@
 //!    deliberate deviation (doha_android#229).
 //! 3. The switch was turned on with this SIM in ([`SIM_PROP`]). On a
 //!    single SIM phone Android keeps one switch for all SIMs, so a SIM
-//!    put in later would otherwise start using data by itself.
+//!    put in later would otherwise start using data by itself. Android's
+//!    reports don't say who changed the switch; [`Choice`] tells.
 //!
 //! Calls that are up when the gate closes are ended ([`GATE_POLL`]).
 //!
@@ -158,6 +159,50 @@ impl fmt::Display for Closed {
                 "the mobile data switch was not turned on for this SIM; turn it off and on again",
             ),
         }
+    }
+}
+
+/// What was reported of the switch since the SIM that is in was identified,
+/// to tell someone's choice for this SIM from Android's own reports.
+///
+/// Android's `DataSettingsManager` (Android 17) reports the switch when it
+/// starts, when the data service binds, at SIM_LOADED, when device
+/// provisioning changes, and when the setting is changed. It reports the
+/// setting of the phone's current subscription, or before the setup wizard
+/// is done `device_provisioning_mobile_data` (off by default) instead. So
+/// off then on also comes from Android alone, with nobody touching the
+/// switch: at the end of the setup wizard, with the setting left on by
+/// another SIM; and on a phone with a setting per SIM, when the value
+/// before a SIM was loaded isn't the one after it.
+///
+/// Only on, off, on counts therefore. By itself Android would have to change
+/// its mind twice for that, within one SIM load: a subscription becomes
+/// known once, and the wizard ends once and starts from off. Anything that
+/// starts another such round clears this ([`Data::forget_choice`]). For a
+/// new SIM someone may have to turn the switch off and on once more; the
+/// alternative is data nobody asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// No on yet.
+    #[default]
+    Nothing,
+    /// On.
+    On,
+    /// On, then off: the next on is a choice.
+    OnOff,
+}
+
+impl Choice {
+    /// Takes the next report; whether it is someone turning the switch on.
+    fn report(&mut self, on: bool) -> bool {
+        let (next, chosen) = match (*self, on) {
+            (Choice::OnOff, true) => (Choice::On, true),
+            (Choice::Nothing, true) => (Choice::On, false),
+            (Choice::On, false) => (Choice::OnOff, false),
+            (same, _) => (same, false),
+        };
+        *self = next;
+        chosen
     }
 }
 
@@ -725,6 +770,8 @@ pub struct Data<T: Transport> {
     pub gate_logged: Option<Closed>,
     /// `setUserDataEnabled`; `None` until Android calls it.
     pub user_enabled: Option<bool>,
+    /// See [`Choice`].
+    choice: Choice,
     /// [`SIM_PROP`] as set by this process, which counts even if the
     /// property couldn't be written.
     pub sim: Option<String>,
@@ -751,6 +798,7 @@ impl<T: Transport> Default for Data<T> {
             allowed: true,
             gate_logged: None,
             user_enabled: None,
+            choice: Choice::default(),
             sim: None,
             gate_epoch: Arc::new(AtomicU64::new(0)),
             gate_next: None,
@@ -798,8 +846,27 @@ impl<T: Transport> Data<T> {
         }
     }
 
+    /// Android reported the switch with `sim` in (`None`: no SIM, or not
+    /// known which). Allows data for it if that was someone's choice.
+    pub fn switch_report(&mut self, on: bool, sim: Option<String>) {
+        let Some(sim) = sim else {
+            self.forget_choice();
+            return;
+        };
+        if self.choice.report(on) {
+            info!("mobile data switched on for this SIM");
+            self.allow_sim(sim);
+        }
+    }
+
+    /// Android may report the switch by itself now: the SIM changed or is
+    /// being loaded, or Android's phone process or the modem restarted.
+    pub fn forget_choice(&mut self) {
+        self.choice = Choice::Nothing;
+    }
+
     /// Remembers that the switch was turned on for the SIM `sim`.
-    pub fn allow_sim(&mut self, sim: String) {
+    fn allow_sim(&mut self, sim: String) {
         if let Some(p) = &self.platform {
             if !lock(p).set_prop(SIM_PROP, &sim) {
                 warn!(

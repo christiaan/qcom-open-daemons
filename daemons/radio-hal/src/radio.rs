@@ -709,9 +709,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         }
     }
 
-    /// A card is in. Two cards never follow each other without this going
-    /// false in between (ril-core's card generation counts its changes to
-    /// true).
+    /// A card is in.
     fn card_seen(&self) -> bool {
         self.state
             .card_status()
@@ -788,11 +786,19 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 }
                 _ => {}
             }
-            let had_card = self.card_seen();
+            let modem_gone = matches!(ev, Event::ModemGone);
+            let sim = (self.card_seen(), self.sim_id());
             let notes = self.state.apply(ev);
-            if self.card_seen() != had_card {
+            let now = (self.card_seen(), self.sim_id());
+            if now != sim || modem_gone {
                 // Permission for mobile data is for the SIM that was in.
                 self.data.close_gate(None);
+                self.data.forget_choice();
+                if sim.1.is_some() && now.1.is_some() {
+                    info!("another SIM without a removal seen");
+                    // Ask for this one's provider name, below.
+                    self.sub_ready = false;
+                }
             }
             for n in notes {
                 self.dispatch(&n);
@@ -807,6 +813,11 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                         let ready = self.subscription_ready();
                         if ready && !self.sub_ready {
                             queue.extend(self.query_operator_name());
+                        }
+                        if ready != self.sub_ready {
+                            // Android loads the SIM after this, and then
+                            // reports the mobile data switch by itself.
+                            self.data.forget_choice();
                         }
                         self.sub_ready = ready;
                     }
@@ -1008,17 +1019,19 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         let slot = self.state.config().slot;
         let session = sim::card_session(slot)?;
         let c = self.clients.as_mut()?;
-        match c
-            .uim
-            .read_transparent(&session, &files::ef_iccid(), 0, 10, TIMEOUT)
-        {
-            Ok(r) => match r.into_data() {
-                Ok(d) => sim::iccid_from_ef(d.expose()),
-                Err(e) => {
-                    warn!("EF ICCID read: {e}");
-                    None
-                }
-            },
+        let mut read = || {
+            c.uim
+                .read_transparent(&session, &files::ef_iccid(), 0, 10, TIMEOUT)
+                .and_then(|r| r.into_data())
+        };
+        // A failure leaves the SIM unknown, and mobile data off, until the
+        // next card status: try twice if the modem answers.
+        let r = match read() {
+            Err(qmi::Error::Qmi(_)) => read(),
+            r => r,
+        };
+        match r {
+            Ok(d) => sim::iccid_from_ef(d.expose()),
             Err(e) => {
                 warn!("EF ICCID read: {e}");
                 None
@@ -2156,10 +2169,15 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         dat::gate_failure(why)
     }
 
+    /// Android's phone process (re)started: it reports the mobile data
+    /// switch by itself then, see [`dat::Choice`].
+    pub fn data_client_connected(&mut self) {
+        self.data.forget_choice();
+    }
+
     /// `setUserDataEnabled`: the state of the mobile data switch. Android
-    /// repeats it when its data service starts and when a SIM is loaded;
-    /// only the change from off to on is someone allowing data, for the
-    /// SIM that is in.
+    /// repeats it by itself; [`dat::Choice`] says when it is someone
+    /// allowing data for the SIM that is in.
     pub fn set_user_data_enabled(&mut self, on: bool) -> i32 {
         let was = self.data.user_enabled.replace(on);
         if was != Some(on) {
@@ -2169,12 +2187,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             // Android ends its own calls; the check takes what it leaves.
             self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
         }
-        if on && was == Some(false) {
-            match self.sim_id() {
-                Some(id) => self.data.allow_sim(id),
-                None => warn!("mobile data switched on without a known SIM: not allowed for one"),
-            }
-        }
+        let sim = self.sim_id();
+        self.data.switch_report(on, sim);
         error::NONE
     }
 
@@ -4186,10 +4200,16 @@ mod data_tests {
         r.process(Svc::Uim);
     }
 
-    /// Someone turns the mobile data switch on.
+    /// Android reports the mobile data switch.
+    fn reports(r: &mut Radio<MockT, Recorder>, on: &[bool]) {
+        for &on in on {
+            r.set_user_data_enabled(on);
+        }
+    }
+
+    /// Someone turns the mobile data switch off and on; it was on.
     fn switch_on(r: &mut Radio<MockT, Recorder>) {
-        r.set_user_data_enabled(false);
-        r.set_user_data_enabled(true);
+        reports(r, &[true, false, true]);
     }
 
     /// A ready-SIM radio with the data platform and the image's property;
@@ -4208,7 +4228,9 @@ mod data_tests {
         r.set_data_platform(d.platform());
         r.set_user_data_enabled(false);
         if open {
-            r.set_user_data_enabled(true);
+            switch_on(&mut r);
+            // As if that was a while ago: the next check is due at once.
+            r.data.gate_next = None;
         }
         (m, d, r)
     }
@@ -4236,11 +4258,154 @@ mod data_tests {
         assert!(set_up_is_refused(&mut r));
         r.set_user_data_enabled(false);
         assert!(set_up_is_refused(&mut r));
+        // Off to on can be Android's doing, see below.
+        r.set_user_data_enabled(true);
+        assert!(set_up_is_refused(&mut r));
+        r.set_user_data_enabled(false);
+        assert!(set_up_is_refused(&mut r));
         assert!(d.wds.borrow().is_empty());
         r.set_user_data_enabled(true);
         assert!(!set_up_is_refused(&mut r));
         r.set_user_data_enabled(false);
         assert!(set_up_is_refused(&mut r));
+        // Chosen for this SIM already: once is enough from now on.
+        r.set_user_data_enabled(true);
+        assert!(!set_up_is_refused(&mut r));
+    }
+
+    /// A radio with SIM B in, which nobody allowed; SIM A is.
+    fn other_sim() -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
+        let (m, d, mut r) = setup(true);
+        card(&m, &mut r, None);
+        set_iccid(&m, &SIM_B);
+        card(&m, &mut r, Some(USIM_READY));
+        (m, d, r)
+    }
+
+    /// What Android sends by itself with another SIM in, per place in
+    /// `DataSettingsManager` (frameworks/opt/telephony).
+    #[test]
+    fn android_alone_never_allows_a_sim() {
+        for seq in [
+            // Boot and phone process start: initialized, service bound,
+            // SIM_LOADED; one setting for all SIMs.
+            &[true, true, true][..],
+            // The same, with the default or the old SIM's setting until the
+            // subscription is known.
+            &[false, false, true],
+            &[false, true, true],
+            &[true, true, false],
+            // SIM insert or swap: SIM_LOADED.
+            &[true],
+            &[false, true],
+            // The setup wizard ends with the setting left on: provisioning
+            // data off, then the setting.
+            &[false, false, false, true],
+        ] {
+            let (_m, d, mut r) = other_sim();
+            reports(&mut r, seq);
+            assert!(set_up_is_refused(&mut r), "{seq:?}");
+            // The switch was off before the swap.
+            let (_m, _d, mut r) = other_sim();
+            r.set_user_data_enabled(false);
+            r.data_client_connected();
+            reports(&mut r, seq);
+            assert!(set_up_is_refused(&mut r), "off, {seq:?}");
+            assert!(d.wds.borrow().is_empty());
+        }
+    }
+
+    /// Reports from before an event that makes Android report by itself
+    /// don't count after it, wherever it falls in a toggle.
+    #[test]
+    fn a_choice_does_not_span_a_sim_load_or_restart() {
+        type Step = fn(&Modem, &mut Radio<MockT, Recorder>);
+        let steps: [(&str, Step); 6] = [
+            ("SIM out and in", |m, r| {
+                card(m, r, None);
+                card(m, r, Some(USIM_READY));
+            }),
+            ("SIM loaded: PIN entered", |m, r| {
+                card(m, r, Some(USIM_PIN));
+                card(m, r, Some(USIM_READY));
+            }),
+            ("swapped, no removal seen", |m, r| {
+                set_iccid(m, &SIM_A);
+                card(m, r, Some(USIM_READY));
+                set_iccid(m, &SIM_B);
+                card(m, r, Some(USIM_READY));
+            }),
+            ("phone process restart", |_, r| r.data_client_connected()),
+            ("modem restart", |m, r| {
+                r.detach();
+                r.attach(m.clients());
+            }),
+            ("ICCID unreadable for a while", |m, r| {
+                m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+                card(m, r, Some(USIM_READY));
+                set_iccid(m, &SIM_B);
+                card(m, r, Some(USIM_READY));
+            }),
+        ];
+        for (name, step) in steps {
+            for (before, after) in [
+                (&[true, false][..], &[true][..]),
+                (&[true], &[false, true]),
+                (&[], &[false, true]),
+            ] {
+                let (m, _d, mut r) = other_sim();
+                reports(&mut r, before);
+                step(&m, &mut r);
+                reports(&mut r, after);
+                assert!(
+                    set_up_is_refused(&mut r),
+                    "{name}: {before:?} then {after:?}"
+                );
+                // Someone toggles once more.
+                reports(&mut r, &[false, true]);
+                assert!(!set_up_is_refused(&mut r), "{name}");
+            }
+        }
+    }
+
+    /// The SIM is identified late: what came before doesn't count.
+    #[test]
+    fn toggles_before_the_sim_is_known_do_not_count() {
+        let (m, _d, mut r) = setup(true);
+        card(&m, &mut r, None);
+        m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+        card(&m, &mut r, Some(USIM_READY));
+        switch_on(&mut r);
+        assert_eq!(r.data_gate(), Err(Closed::NoSim));
+        set_iccid(&m, &SIM_B);
+        card(&m, &mut r, Some(USIM_READY));
+        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+        reports(&mut r, &[false, true]);
+        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+    }
+
+    /// The modem's status for the removal was missed: the new SIM is
+    /// recognized by its ICCID, and the calls of the old one end.
+    #[test]
+    fn swap_without_a_removal_seen_closes_the_gate() {
+        let (m, _d, mut r) = setup(true);
+        r.setup_data_call(&profile(protocol::IP));
+        let epoch = r.data.epoch();
+        set_iccid(&m, &SIM_B);
+        card(&m, &mut r, Some(USIM_READY));
+        assert_ne!(r.data.epoch(), epoch);
+        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+        check_gate(&mut r, Instant::now());
+        assert!(r.data_call_list().is_empty());
+    }
+
+    /// One failed ICCID read is repeated at once and changes nothing.
+    #[test]
+    fn iccid_read_is_tried_twice() {
+        let (m, _d, mut r) = setup(true);
+        m.uim.reply_once(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+        card(&m, &mut r, Some(USIM_PIN));
+        assert_eq!(r.data_gate(), Ok(()));
     }
 
     /// Off in Android: no new call at once; what Android leaves up (an
