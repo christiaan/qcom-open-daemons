@@ -18,7 +18,7 @@ definitions and the specifications ril-core cites; no RIL code was used.
 | `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
 | `IRadioData/slot1` | `setupDataCall`, `deactivateDataCall`, `getDataCallList`, `dataCallListChanged` over WDS and rmnet links (#229, see "Mobile data"). `setUserDataEnabled`: **no data call while the switch is off**, see there. `setDataProfile`, `setInitialAttachApn` (kept, not written to the modem), `setDataAllowed`: `NONE`. Throttling, keepalive, PDU session ids, slicing, handover: `REQUEST_NOT_SUPPORTED`. |
 | `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
-| `IRadioVoice/slot1` | CS calls over QMI Voice (doha_android#267): `dial` (CLIR as `#31#`/`*31#` prefix), `acceptCall`, `rejectCall`, `hangup` (`gsmIndex` is the modem's call id), `hangupWaitingOrBackground` (how Android rejects a ringing call), `hangupForegroundResumeBackground` (radio off during a call; a held call isn't resumed), `getCurrentCalls`, `sendDtmf`/`startDtmf`/`stopDtmf`/`sendBurstDtmf`; `callStateChanged` from the All Call Status indication. No `emergencyDial`, conference, hold/switch, call waiting or forwarding, USSD (all `REQUEST_NOT_SUPPORTED`); `getLastCallFailCause` (Android then assumes normal clearing) and `setMute` (its result is ignored; muting is the audio HAL's) unsupported too. Host-tested against a mock modem only: not run on the phone, and call audio is a separate ticket (#240). |
+| `IRadioVoice/slot1` | CS calls over QMI Voice (doha_android#267): `dial` (CLIR as `#31#`/`*31#` prefix), `acceptCall`, `rejectCall`, `hangup` (`gsmIndex` is the modem's call id), `hangupWaitingOrBackground` (how Android rejects a ringing call), `hangupForegroundResumeBackground` (radio off during a call; a held call isn't resumed), `getCurrentCalls`, `sendDtmf`/`startDtmf`/`stopDtmf`/`sendBurstDtmf`; `callStateChanged` from the All Call Status indication. `emergencyDial` (see Emergency calls below). No conference, hold/switch, call waiting or forwarding, USSD (all `REQUEST_NOT_SUPPORTED`); `getLastCallFailCause` (Android then assumes normal clearing) and `setMute` (its result is ignored; muting is the audio HAL's) unsupported too. Host-tested against a mock modem only: not run on the phone, and call audio is a separate ticket (#240). |
 
 `IRadioIms` and `ISap` are optional for Android's `RIL.java` and not
 declared.
@@ -323,18 +323,50 @@ in `out/` (`AOSP=~/android/doha-24.0 gen/typecheck-android.sh`; writes
 only to `/tmp`). It passes with no warnings on the LineageOS 24 tree;
 the service hasn't been built by Soong or run yet.
 
-## Emergency call guard
+## Emergency calls (doha_android#295)
 
-This service can't place an emergency call yet (`emergencyDial` answers
-`REQUEST_NOT_SUPPORTED`), and every build has a guard that keeps it from
-doing so by accident (`crates/qmi/src/guard.rs`, doha_android#295). It
+`emergencyDial` places the call through QMI Voice Dial Call with the bare
+number (never a CLIR prefix) and call type TLV 0x10 = 9 (emergency, libqmi
+`QMI_VOICE_CALL_TYPE_EMERGENCY`). The plan (`ril_core::voice::emergency_plan`,
+first match wins):
+
+1. `isTesting` (Android's emergency number test mode): a normal call, never
+   type 9; refused (`OPERATION_NOT_ALLOWED`, nothing sent) if the guard's
+   number check holds the number for an emergency number or it has at most
+   6 digits, as a modem may turn a plain 112 into an emergency call by
+   itself.
+2. Not dialable: `INVALID_ARGUMENTS`.
+3. Routing normal, no known emergency intent, registered with full
+   service: a normal call, an emergency call if the modem refuses it.
+4. Otherwise: an emergency call. If the modem refuses the request format
+   (malformed, invalid argument, not supported), once more without the
+   type, so its own 112 recognition can work. After a timeout the call list
+   decides; there is never a blind second dial.
+
+Categories and URNs are ignored (a general emergency call; URNs are IMS
+only). The log line `emergency dial: plan ..., error ...` has no number.
+`dial` also drops the CLIR prefix for 112 and 911. Host-tested against the
+mock modem only. **Nobody can show safely that this modem accepts type 9 or
+that a network takes the call**; no real emergency call has been made.
+Not done yet: waiting for service after the radio was switched on (from
+airplane mode Android dials as soon as the radio is on, without waiting for a
+cell: `TelephonyConnectionService.isOkToCall` leaves that to `emergencyDial`
+on HAL 1.4 and later, so today the modem may refuse it), a Voice
+client of its own for emergencies (today one missing QMI service or a slow
+request can delay or block it), `getLastCallFailCause`, the SIM's EF_ECC
+list (none is sent, so Android uses 112/911 and its database).
+
+### The guard
+
+Every build has a guard that keeps the service from placing an emergency
+call by accident (`crates/qmi/src/guard.rs`, doha_android#295). It
 sits right before the only `send_to` of `qmi::Client`, so every request to
 the Voice service passes it. It refuses: a dial with any call type but
 voice; a dial to an emergency number, to any number of up to 6 digits
 (the SIM's own emergency numbers can't be longer) or to one that isn't
 plain digits; a message it can't parse; and every Voice message not on its
 allow-list, so also USSD and supplementary services. Short service numbers
-such as a voicemail code are refused too. `dial` then answers
+such as a voicemail code are refused too. `dial` and `emergencyDial` then answer
 `OPERATION_NOT_ALLOWED`, which Android shows as a call that ended, without
 trying again. The log says why, without the number.
 
@@ -344,7 +376,9 @@ in a phone test if that line is missing.
 The guard is on unless the `qmi` crate is built with the feature
 `allow-real-emergency-calls` (`features` of `libqmi_rust` in
 `crates/qmi/Android.bp`). **Only the owner decides to switch it off.** It
-must be off in a build meant for daily use, or 112 can't work there.
+must be off in a build meant for daily use, or 112 can't work there: with
+it on, every `emergencyDial` that isn't a test call to an ordinary number
+ends in `OPERATION_NOT_ALLOWED`, exactly as before.
 
 It doesn't cover calls the modem starts by itself (SIM toolkit, eCall),
 SMS, or other programs that talk to the modem without the `qmi` crate.

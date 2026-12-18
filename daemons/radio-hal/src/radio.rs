@@ -286,6 +286,97 @@ pub fn radio_error_of(e: &qmi::Error) -> i32 {
     }
 }
 
+/// What [`run_emergency_plan`] needs from the modem.
+pub trait EmergencyDialer {
+    /// Dial Call with the plan's number and this call type; the call id.
+    fn dial(&mut self, call_type: Option<u8>) -> Result<u8, qmi::Error>;
+    /// Reads the call list again: whether it holds an outgoing call.
+    fn outgoing_call(&mut self) -> bool;
+}
+
+/// Whether the modem refused a Dial Call for its format (the call type TLV
+/// it may not know), not for the call: then the dial is tried once more
+/// without the type, and the modem's own emergency number recognition
+/// (3GPP TS 22.101 section 10) decides.
+fn refused_format(e: &qmi::Error) -> bool {
+    matches!(e, qmi::Error::Qmi(r) if matches!(r.error,
+        qmi::error_code::MALFORMED_MSG
+            | qmi::error_code::INVALID_ARGUMENT
+            | qmi::error_code::NOT_SUPPORTED))
+}
+
+/// Places the `emergencyDial` call by `plan` (doha_android#295); the
+/// `RadioError` to answer and what happened, for the log (no number).
+///
+/// - Never more than one fallback, and never a blind second dial: after a
+///   timeout the call may exist, so the call list decides.
+/// - The guard's refusal ([`qmi::Error::Blocked`]) ends it: nothing was
+///   sent and no other way is tried.
+pub fn run_emergency_plan(
+    plan: calls::EmergencyPlan,
+    d: &mut impl EmergencyDialer,
+) -> (i32, &'static str) {
+    use calls::EmergencyPlan::*;
+    fn once(d: &mut impl EmergencyDialer, t: Option<u8>) -> Result<(), qmi::Error> {
+        match d.dial(t) {
+            Ok(_) => Ok(()),
+            Err(qmi::Error::Timeout) if d.outgoing_call() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    let emergency = |d: &mut _| match once(d, Some(voice::call_type::EMERGENCY)) {
+        Ok(()) => (error::NONE, "emergency call"),
+        Err(e) if refused_format(&e) => match once(d, None) {
+            Ok(()) => (error::NONE, "type refused, plain call"),
+            Err(e) => (radio_error_of(&e), "type refused, plain call failed"),
+        },
+        Err(e) => (radio_error_of(&e), "emergency call failed"),
+    };
+    match plan {
+        Refuse => (
+            error::OPERATION_NOT_ALLOWED,
+            "test call to an emergency number refused",
+        ),
+        Normal => match once(d, None) {
+            Ok(()) => (error::NONE, "normal call"),
+            Err(e) => (radio_error_of(&e), "normal call failed"),
+        },
+        Emergency => emergency(d),
+        NormalThenEmergency => match once(d, None) {
+            Ok(()) => (error::NONE, "normal call"),
+            Err(qmi::Error::Qmi(_)) => match emergency(d) {
+                (error::NONE, _) => (error::NONE, "normal call refused, emergency call"),
+                failed => failed,
+            },
+            Err(e) => (radio_error_of(&e), "normal call failed"),
+        },
+    }
+}
+
+/// [`EmergencyDialer`] on the radio's Voice client.
+struct RadioDialer<'a, T: Transport, C: Callbacks> {
+    radio: &'a mut Radio<T, C>,
+    number: &'a str,
+}
+
+impl<T: Transport, C: Callbacks> EmergencyDialer for RadioDialer<'_, T, C> {
+    fn dial(&mut self, call_type: Option<u8>) -> Result<u8, qmi::Error> {
+        let r = match self.radio.voice() {
+            Ok(v) => v.dial_as(self.number, call_type, TIMEOUT),
+            Err(_) => Err(qmi::Error::ServiceGone),
+        };
+        self.radio.drain();
+        if let Ok(id) = r {
+            info!("dialing, call {id}");
+        }
+        r
+    }
+
+    fn outgoing_call(&mut self) -> bool {
+        self.radio.refresh_calls().is_ok() && self.radio.calls.calls().iter().any(|c| !c.is_mt)
+    }
+}
+
 /// The wait between Get Operating Mode polls while the mode is transient.
 const MODE_POLL: Duration = Duration::from_secs(1);
 
@@ -1808,6 +1899,51 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             }
             Err(e) => e,
         }
+    }
+
+    /// `emergencyDial` (doha_android#295): plan from
+    /// [`calls::emergency_plan`], executed by [`run_emergency_plan`].
+    /// `categories` and `urns` are ignored (AIDL allows that; URNs are IMS
+    /// only): a call without a category is a general emergency call. The
+    /// number is never logged. With the guard on (test builds) every
+    /// emergency call ends in `OPERATION_NOT_ALLOWED` and nothing is sent.
+    pub fn emergency_dial(
+        &mut self,
+        address: &str,
+        routing: i32,
+        known_intent: bool,
+        is_testing: bool,
+        categories: i32,
+    ) -> i32 {
+        let registered = matches!(
+            self.state.voice_registration().reg_state,
+            ril_core::aidl::RegState::RegHome | ril_core::aidl::RegState::RegRoaming
+        );
+        let (number, plan) =
+            match calls::emergency_plan(address, routing, known_intent, is_testing, registered) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("emergency dial: number not dialable");
+                    return e;
+                }
+            };
+        let mut d = RadioDialer {
+            radio: self,
+            number: &number,
+        };
+        let (e, what) = run_emergency_plan(plan, &mut d);
+        let msg = format!(
+            "emergency dial: plan {}, routing {routing}, intent {known_intent}, \
+             testing {is_testing}, categories {categories:#x}, registered {registered}: \
+             {what}, error {e}",
+            plan.name()
+        );
+        if e == error::NONE {
+            info!("{msg}");
+        } else {
+            warn!("{msg}");
+        }
+        e
     }
 
     /// `acceptCall`: answers the ringing call (or else the waiting one).
@@ -4003,6 +4139,194 @@ mod tests {
         assert_eq!(
             m.voice.payloads(voice::msg::DIAL_CALL),
             vec![voice::dial_request("*31#0201234567", None).unwrap()]
+        );
+    }
+
+    /// A scripted [`EmergencyDialer`]: answers in order, records the call
+    /// types dialed.
+    struct FakeDialer {
+        answers: VecDeque<Result<u8, qmi::Error>>,
+        outgoing: bool,
+        dialed: Vec<Option<u8>>,
+        list_read: usize,
+    }
+
+    impl FakeDialer {
+        fn new(answers: Vec<Result<u8, qmi::Error>>, outgoing: bool) -> Self {
+            FakeDialer {
+                answers: answers.into(),
+                outgoing,
+                dialed: Vec::new(),
+                list_read: 0,
+            }
+        }
+    }
+
+    impl EmergencyDialer for FakeDialer {
+        fn dial(&mut self, t: Option<u8>) -> Result<u8, qmi::Error> {
+            self.dialed.push(t);
+            self.answers.pop_front().expect("no unexpected dial")
+        }
+        fn outgoing_call(&mut self) -> bool {
+            self.list_read += 1;
+            self.outgoing
+        }
+    }
+
+    fn qmi_err(code: u16) -> qmi::Error {
+        qmi::Error::Qmi(qmi::ResponseResult {
+            result: 1,
+            error: code,
+        })
+    }
+
+    /// `run_emergency_plan` (#295): one fallback at most, never a blind
+    /// second dial, the guard ends it.
+    #[test]
+    fn emergency_plan_runs() {
+        use calls::EmergencyPlan::*;
+        const EM: Option<u8> = Some(voice::call_type::EMERGENCY);
+        let run = |plan, answers, outgoing| {
+            let mut d = FakeDialer::new(answers, outgoing);
+            let (e, _) = run_emergency_plan(plan, &mut d);
+            (e, d.dialed, d.list_read)
+        };
+        // Refuse: nothing dialed.
+        assert_eq!(
+            run(Refuse, vec![], false),
+            (error::OPERATION_NOT_ALLOWED, vec![], 0)
+        );
+        // Normal: type absent, never the emergency type, no fallback.
+        assert_eq!(
+            run(Normal, vec![Ok(1)], false),
+            (error::NONE, vec![None], 0)
+        );
+        assert_eq!(
+            run(Normal, vec![Err(qmi_err(error_code::NOT_SUPPORTED))], false),
+            (error::MODEM_ERR, vec![None], 0)
+        );
+        // Emergency: type 9.
+        assert_eq!(
+            run(Emergency, vec![Ok(1)], false),
+            (error::NONE, vec![EM], 0)
+        );
+        // The type refused for its format: once more without it.
+        for code in [
+            error_code::MALFORMED_MSG,
+            error_code::INVALID_ARGUMENT,
+            error_code::NOT_SUPPORTED,
+        ] {
+            assert_eq!(
+                run(Emergency, vec![Err(qmi_err(code)), Ok(1)], false),
+                (error::NONE, vec![EM, None], 0)
+            );
+            assert_eq!(
+                run(
+                    Emergency,
+                    vec![Err(qmi_err(code)), Err(qmi_err(code))],
+                    false
+                ),
+                (error::MODEM_ERR, vec![EM, None], 0)
+            );
+        }
+        // Refused for another reason: no second dial.
+        assert_eq!(
+            run(Emergency, vec![Err(qmi_err(error_code::INTERNAL))], false),
+            (error::MODEM_ERR, vec![EM], 0)
+        );
+        // Timeout: the call list decides, no second dial.
+        assert_eq!(
+            run(Emergency, vec![Err(qmi::Error::Timeout)], true),
+            (error::NONE, vec![EM], 1)
+        );
+        assert_eq!(
+            run(Emergency, vec![Err(qmi::Error::Timeout)], false),
+            (error::INTERNAL_ERR, vec![EM], 1)
+        );
+        // The guard: nothing was sent, nothing else is tried.
+        let blocked = || Err(qmi::Error::Blocked(qmi::guard::Blocked::CallType));
+        assert_eq!(
+            run(Emergency, vec![blocked()], false),
+            (error::OPERATION_NOT_ALLOWED, vec![EM], 0)
+        );
+        assert_eq!(
+            run(NormalThenEmergency, vec![blocked()], false),
+            (error::OPERATION_NOT_ALLOWED, vec![None], 0)
+        );
+        // Normal first; the emergency call only after a modem refusal.
+        assert_eq!(
+            run(NormalThenEmergency, vec![Ok(1)], false),
+            (error::NONE, vec![None], 0)
+        );
+        assert_eq!(
+            run(
+                NormalThenEmergency,
+                vec![Err(qmi_err(error_code::INTERNAL)), Ok(2)],
+                false
+            ),
+            (error::NONE, vec![None, EM], 0)
+        );
+        assert_eq!(
+            run(NormalThenEmergency, vec![Err(qmi::Error::Timeout)], true),
+            (error::NONE, vec![None], 1)
+        );
+        assert_eq!(
+            run(
+                NormalThenEmergency,
+                vec![Err(qmi::Error::ServiceGone)],
+                false
+            ),
+            (error::RADIO_NOT_AVAILABLE, vec![None], 0)
+        );
+    }
+
+    /// `emergencyDial` on the simulated modem with the guard on (every
+    /// host test build): no emergency call and no emergency number reach
+    /// the modem; a test call (`isTesting`) to an ordinary number goes out
+    /// as a normal call, byte for byte.
+    #[test]
+    fn emergency_dial_with_the_guard() {
+        if !qmi::guard::ACTIVE {
+            return;
+        }
+        let m = Modem::new();
+        m.no_sim_online();
+        m.voice.reply(voice::msg::DIAL_CALL, ok(&[0x10, 1, 0, 1]));
+        let mut r = m.radio();
+        r.callbacks().clear();
+        for n in ["112", "911", "0201234567"] {
+            for rt in [
+                calls::routing::UNKNOWN,
+                calls::routing::EMERGENCY,
+                calls::routing::NORMAL,
+            ] {
+                for intent in [false, true] {
+                    assert_eq!(
+                        r.emergency_dial(n, rt, intent, false, 0),
+                        error::OPERATION_NOT_ALLOWED,
+                        "{n} {rt} {intent}"
+                    );
+                    assert_eq!(
+                        r.emergency_dial("911", rt, intent, true, 0),
+                        error::OPERATION_NOT_ALLOWED
+                    );
+                }
+            }
+        }
+        assert!(m.voice.payloads(voice::msg::DIAL_CALL).is_empty());
+        assert!(r.callbacks().log().is_empty());
+        assert_eq!(
+            r.emergency_dial("12 3", 1, true, false, 0),
+            error::INVALID_ARGUMENTS
+        );
+        // Android's emergency number test mode with an ordinary number.
+        assert_eq!(
+            r.emergency_dial("0201234567", 0, true, true, 0),
+            error::NONE
+        );
+        assert_eq!(
+            m.voice.payloads(voice::msg::DIAL_CALL),
+            vec![voice::dial_request("0201234567", None).unwrap()]
         );
     }
 

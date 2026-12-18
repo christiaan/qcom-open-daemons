@@ -659,6 +659,32 @@ impl RadioVoice {
         self.respond(|r| r.r#dialResponse(&info(serial, e)))
     }
 
+    /// `emergencyDial` (doha_android#295): `Radio::emergency_dial`. URNs
+    /// are IMS only and ignored; the CLIR mode too (no prefix on an
+    /// emergency call).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn h_emergencyDial(
+        &self,
+        serial: i32,
+        d: &voice::Dial::Dial,
+        categories: i32,
+        _urns: &[String],
+        routing: voice::EmergencyCallRouting::EmergencyCallRouting,
+        known_intent: bool,
+        is_testing: bool,
+    ) -> binder::Result<()> {
+        let e = self.slot.with(|r| {
+            r.emergency_dial(
+                &d.r#address,
+                routing.0,
+                known_intent,
+                is_testing,
+                categories,
+            )
+        });
+        self.respond(|r| r.r#emergencyDialResponse(&info(serial, e)))
+    }
+
     pub(super) fn h_acceptCall(&self, serial: i32) -> binder::Result<()> {
         let e = self.slot.with(|r| r.accept_call());
         self.respond(|r| r.r#acceptCallResponse(&info(serial, e)))

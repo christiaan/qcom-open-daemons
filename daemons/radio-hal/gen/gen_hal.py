@@ -71,6 +71,7 @@ HANDWRITTEN = {
         "setResponseFunctions", "dial", "acceptCall", "rejectCall", "hangup",
         "hangupWaitingOrBackground", "hangupForegroundResumeBackground",
         "getCurrentCalls", "sendDtmf", "startDtmf", "stopDtmf", "sendBurstDtmf",
+        "emergencyDial",
     },
 }
 

@@ -545,7 +545,7 @@ impl android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadio
         self.h_dial(_arg_serial, _arg_dialInfo)
     }
     fn r#emergencyDial(&self, _arg_serial: i32, _arg_dialInfo: &android_hardware_radio_voice::aidl::android::hardware::radio::voice::Dial::Dial, _arg_categories: i32, _arg_urns: &[String], _arg_routing: android_hardware_radio_voice::aidl::android::hardware::radio::voice::EmergencyCallRouting::EmergencyCallRouting, _arg_hasKnownUserIntentEmergency: bool, _arg_isTesting: bool) -> binder::Result<()> {
-        self.respond(|r| r.r#emergencyDialResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+        self.h_emergencyDial(_arg_serial, _arg_dialInfo, _arg_categories, _arg_urns, _arg_routing, _arg_hasKnownUserIntentEmergency, _arg_isTesting)
     }
     fn r#exitEmergencyCallbackMode(&self, _arg_serial: i32) -> binder::Result<()> {
         self.respond(|r| r.r#exitEmergencyCallbackModeResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))

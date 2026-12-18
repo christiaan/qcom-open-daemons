@@ -231,9 +231,9 @@ service!(
     dyn msg::IRadioMessagingResponse::IRadioMessagingResponse
 );
 service!(
-    /// `IRadioVoice/slot1`: CS calls over QMI Voice (dial, answer,
-    /// reject, hang up, DTMF, call list); no emergency calls, no
-    /// conference, hold or supplementary services.
+    /// `IRadioVoice/slot1`: CS calls over QMI Voice (dial, emergency
+    /// dial, answer, reject, hang up, DTMF, call list); no conference,
+    /// hold or supplementary services.
     RadioVoice,
     dyn voice::IRadioVoiceResponse::IRadioVoiceResponse
 );
@@ -280,9 +280,10 @@ pub fn main() -> ExitCode {
         warn!("emergency call guard OFF: this build can call emergency numbers");
     }
     let ind = Arc::new(Indications::default());
-    // Limited service is reported as emergency only (`_EM`) even though
-    // IRadioVoice has no emergencyDial yet: Android then shows "emergency calls
-    // only" and offers the emergency dialer, as the owner wants (#222).
+    // Limited service is reported as emergency only (`_EM`): Android then
+    // offers the emergency dialer (#222). emergencyDial places the call as
+    // an emergency call (#295), except with the guard on (test builds),
+    // where it is refused and nothing is sent.
     let config = Config {
         emergency_calls: true,
         ..Config::default()
