@@ -857,6 +857,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
                 // Permission for mobile data is for the SIM that was in.
                 self.data.close_gate(None);
                 self.data.forget_choice();
+                self.data.sim_changed();
                 if sim.0.is_some() && now.0.is_some() && sim.0 != now.0 {
                     info!("another SIM without a removal seen");
                     // Ask for this one's provider name, below.
@@ -2362,6 +2363,11 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             warn!("setupDataCall refused: {why}");
             self.data.gate_logged = Some(why);
         }
+        if why == Closed::OtherSim {
+            // Ask for a person's approval, see [`dat::APPROVE_PROP`].
+            let sim = self.sim_id();
+            self.data.set_needed(sim.as_deref());
+        }
         let mut r = dat::gate_failure(why);
         let sim = matches!(why, Closed::NoSim | Closed::NoCardEvents);
         if sim && self.card_seen() && !self.card_retry_soon() {
@@ -2390,7 +2396,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
             self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
         }
         let sim = self.sim_id();
-        self.data.switch_report(on, sim);
+        self.data.switch_report(on, sim.clone());
+        self.data.try_approval(sim.as_deref());
         error::NONE
     }
 
@@ -2408,6 +2415,8 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
         if self.clients.is_none() {
             return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
         }
+        let sim = self.sim_id();
+        self.data.try_approval(sim.as_deref());
         if let Err(why) = self.data_gate() {
             // Only the ICCID is missing and nothing will read it: the read
             // below does, or a SIM allowed before stays refused until its
@@ -4984,6 +4993,108 @@ mod data_tests {
         // Never chosen on this /data (an update with the switch on).
         d.props.lock().unwrap().remove(SIM_PROP);
         assert!(set_up_is_refused(&mut restart()));
+    }
+
+    fn approval_ids() -> (String, String) {
+        (
+            crate::data::sim_id("89314400000000000001"),
+            crate::data::sim_id("89314400000000000002"),
+        )
+    }
+
+    /// A person's approval for the SIM that is in allows it with the
+    /// switch just on, no off and on.
+    #[test]
+    fn approval_allows_the_new_sim() {
+        use crate::data::{APPROVE_PROP, NEEDED_PROP};
+        let (_a, b) = approval_ids();
+        let (_m, d, mut r) = other_sim();
+        assert!(set_up_is_refused(&mut r));
+        // The refusal says which SIM waits for an approval.
+        assert_eq!(d.props.lock().unwrap()[NEEDED_PROP], b);
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(!set_up_is_refused(&mut r));
+        let p = d.props.lock().unwrap();
+        assert_eq!(p[SIM_PROP], b);
+        assert_eq!(p[APPROVE_PROP], "");
+        assert_eq!(p[NEEDED_PROP], "");
+    }
+
+    /// The approval alone never opens the gate: not for another SIM, not
+    /// with the switch off, not before setup is finished, not empty, not
+    /// after the SIM changed.
+    #[test]
+    fn approval_that_does_not_count() {
+        use crate::data::APPROVE_PROP;
+        let (a, b) = approval_ids();
+        // For the SIM that was in before.
+        let (_m, d, mut r) = other_sim();
+        d.set_prop(APPROVE_PROP, &a);
+        assert!(set_up_is_refused(&mut r));
+        // Garbage and empty.
+        d.set_prop(APPROVE_PROP, "ffffffff");
+        assert!(set_up_is_refused(&mut r));
+        d.set_prop(APPROVE_PROP, "");
+        assert!(set_up_is_refused(&mut r));
+        // Switch off: still refused, and the approval isn't used up.
+        let (_m, d, mut r) = other_sim();
+        r.set_user_data_enabled(false);
+        d.set_prop(APPROVE_PROP, &b);
+        r.set_user_data_enabled(false);
+        assert!(set_up_is_refused(&mut r));
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], b);
+        // Setup not finished.
+        let (_m, d, mut r) = other_sim();
+        d.props.lock().unwrap().remove(PROVISIONED_PROP);
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(set_up_is_refused(&mut r));
+        // Data property off.
+        let (_m, d, mut r) = other_sim();
+        d.set_prop(GATE_PROP, "0");
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(set_up_is_refused(&mut r));
+        // Not before a SIM is identified.
+        let (m, d, mut r) = other_sim();
+        card(&m, &mut r, None);
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(set_up_is_refused(&mut r));
+    }
+
+    /// An approval given for SIM B is gone when the SIM changes: A and
+    /// then B again need a new one.
+    #[test]
+    fn approval_does_not_outlive_the_sim() {
+        use crate::data::APPROVE_PROP;
+        let (a, b) = approval_ids();
+        let (m, d, mut r) = other_sim();
+        d.set_prop(APPROVE_PROP, &b);
+        card(&m, &mut r, None);
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+        set_iccid(&m, &SIM_A);
+        card(&m, &mut r, Some(USIM_READY));
+        set_iccid(&m, &SIM_B);
+        card(&m, &mut r, None);
+        card(&m, &mut r, Some(USIM_READY));
+        let _ = a;
+        assert!(set_up_is_refused(&mut r));
+    }
+
+    /// Used once: after the data property is forced to 0 and back,
+    /// or the SIM allowed meanwhile moved on, an old approval is gone.
+    #[test]
+    fn approval_is_used_up() {
+        use crate::data::APPROVE_PROP;
+        let (_a, b) = approval_ids();
+        let (m, d, mut r) = other_sim();
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(!set_up_is_refused(&mut r));
+        // SIM A back: not allowed by that approval.
+        card(&m, &mut r, None);
+        set_iccid(&m, &SIM_A);
+        card(&m, &mut r, Some(USIM_READY));
+        // A was allowed before B took over the permission: refused.
+        reports(&mut r, &[true]);
+        assert!(set_up_is_refused(&mut r));
     }
 
     #[test]

@@ -122,6 +122,21 @@ or netlink request, unless all of this holds (`Data::gate`):
    policy must let `vendor_init` set the copy and the service read it. From
    then on Android's own reports change at most once per SIM load.
 
+   **Explicit approval (doha_android#306).** Instead of off, on, off, on, a
+   person can approve the SIM that is in: whatever shows the dialog writes
+   that SIM's id (`sim_id`, 8 hex digits) to `vendor.radio.open.approve_sim`.
+   The service publishes the id of a SIM that waits for this in
+   `vendor.radio.open.approval_needed` (set when it refuses a setup for
+   "other SIM", empty otherwise). The approval counts only if setup is
+   finished, the value is the id of the SIM that is in, and Android's switch
+   is on; it never turns anything on, and nothing here approves by itself.
+   It is used up (cleared) when it counts and whenever the SIM is removed,
+   replaced or unreadable, so an old approval can't allow a SIM later. It is
+   looked at at `setUserDataEnabled` and `setupDataCall`, so after writing it
+   the writer makes Android try again by turning the switch off and on
+   (a refusal for another SIM gives Android no retry time).
+   The off, on, off, on route stays as well.
+
    What was seen is forgotten when the SIM is removed, replaced, unreadable
    or loaded again, at a modem restart, and when Android's phone process or
    this service restarts (`data::Choice`). What this can't tell from

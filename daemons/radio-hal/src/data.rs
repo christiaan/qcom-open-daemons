@@ -58,6 +58,16 @@ pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
 /// [`sim_id`] of the SIM the mobile data switch was last turned on for;
 /// written by this service.
 pub const SIM_PROP: &str = "persist.vendor.radio.open.data_sim";
+/// Written by this service: [`sim_id`] of the SIM that is in while the
+/// switch is on but data isn't allowed for it yet (an approval is
+/// pending); empty otherwise. Whatever shows an approval dialog reads it.
+pub const NEEDED_PROP: &str = "vendor.radio.open.approval_needed";
+/// A person's explicit approval of mobile data for one SIM: the dialog
+/// writes the [`sim_id`] it was shown for. Only for that SIM, only while it
+/// stays in (cleared at any SIM change), and used up once it counts. SELinux
+/// decides who may write it; the service doesn't, and never approves by
+/// itself.
+pub const APPROVE_PROP: &str = "vendor.radio.open.approve_sim";
 /// `1` once Android's setup is finished. radio-hal-open.rc copies it from
 /// `persist.sys.device_provisioned`, which system_server sets from
 /// `device_provisioned`, for good (until `/data` is wiped); SELinux keeps
@@ -903,6 +913,55 @@ impl<T: Transport> Data<T> {
         }
     }
 
+    /// Takes a person's approval ([`APPROVE_PROP`]) for the SIM `sim` that
+    /// is in, if there is one that counts: setup is finished, the value is
+    /// this SIM's [`sim_id`], and Android's switch is on (the switch stays
+    /// the master: approving never turns anything on). Allows the SIM,
+    /// and uses the approval up.
+    pub fn try_approval(&mut self, sim: Option<&str>) {
+        let Some(p) = self.platform.clone() else {
+            return;
+        };
+        let (approved, finished) = {
+            let l = lock(&p);
+            (l.prop(APPROVE_PROP), l.prop(PROVISIONED_PROP))
+        };
+        let Some(approved) = approved.filter(|a| !a.is_empty()) else {
+            return;
+        };
+        if finished.as_deref() != Some("1") || self.user_enabled != Some(true) {
+            return;
+        }
+        // A value for another SIM is left alone: it may be for the one
+        // that is about to be read. It is cleared when the SIM changes.
+        if sim != Some(approved.as_str()) {
+            return;
+        }
+        if self.sim.as_deref() == sim {
+            // Allowed already.
+            lock(&p).set_prop(APPROVE_PROP, "");
+            return;
+        }
+        info!("mobile data approved for this SIM");
+        self.allow_sim(approved);
+        lock(&p).set_prop(APPROVE_PROP, "");
+    }
+
+    /// Publishes (or withdraws) [`NEEDED_PROP`].
+    pub fn set_needed(&mut self, sim: Option<&str>) {
+        if let Some(p) = &self.platform {
+            lock(p).set_prop(NEEDED_PROP, sim.unwrap_or(""));
+        }
+    }
+
+    /// The SIM changed or went: an approval was for the old one.
+    pub fn sim_changed(&mut self) {
+        self.set_needed(None);
+        if let Some(p) = &self.platform {
+            lock(p).set_prop(APPROVE_PROP, "");
+        }
+    }
+
     /// Android may report the switch by itself now: the SIM changed or is
     /// being loaded, or Android's phone process or the modem restarted.
     pub fn forget_choice(&mut self) {
@@ -919,6 +978,7 @@ impl<T: Transport> Data<T> {
             }
         }
         self.sim = Some(sim);
+        self.set_needed(None);
     }
 
     /// The gate closed, or may have: setups under way are dropped, and the
