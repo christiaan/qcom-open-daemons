@@ -64,9 +64,14 @@ pub mod call_state {
     }
 }
 
-/// `QmiVoiceCallType`: only the ordinary voice call is dialed here.
+/// `QmiVoiceCallType`: the ordinary voice call, and the emergency call
+/// (`QMI_VOICE_CALL_TYPE_EMERGENCY` in libqmi's `qmi-enums-voice.h`). An
+/// emergency call setup carries no called number: with [`EMERGENCY`] the
+/// network connects to the emergency centre whatever number is passed.
+/// The guard ([`crate::guard`]) refuses every type but [`VOICE`].
 pub mod call_type {
     pub const VOICE: u8 = 0;
+    pub const EMERGENCY: u8 = 9;
 }
 
 /// `QmiVoiceCallDirection`.
@@ -272,9 +277,20 @@ impl<T: Transport> Voice<T> {
 
     /// Dials; the call id the modem gave the new call.
     pub fn dial(&mut self, number: &str, timeout: Duration) -> Result<u8, Error> {
+        self.dial_as(number, None, timeout)
+    }
+
+    /// Dials with call type TLV 0x10 ([`call_type`]) if `call_type` is
+    /// given; the call id the modem gave the new call.
+    pub fn dial_as(
+        &mut self,
+        number: &str,
+        call_type: Option<u8>,
+        timeout: Duration,
+    ) -> Result<u8, Error> {
         let m = self
             .client
-            .call(msg::DIAL_CALL, &dial_request(number, None)?, timeout)?;
+            .call(msg::DIAL_CALL, &dial_request(number, call_type)?, timeout)?;
         Ok(m.require(0x10)?)
     }
 
@@ -344,6 +360,11 @@ mod tests {
         assert_eq!(
             dial_request("112", Some(call_type::VOICE)).unwrap(),
             [&[0x01, 3, 0][..], b"112", &[0x10, 1, 0, 0]].concat()
+        );
+        // The emergency call: number as typed, then type 9 (#295).
+        assert_eq!(
+            dial_request("112", Some(call_type::EMERGENCY)).unwrap(),
+            [0x01, 3, 0, b'1', b'1', b'2', 0x10, 1, 0, 9]
         );
         assert_eq!(call_id_request(2), [0x01, 1, 0, 2]);
         assert_eq!(

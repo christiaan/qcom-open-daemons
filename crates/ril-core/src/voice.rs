@@ -6,7 +6,12 @@
 //! - [`dial_string`]: Android's `Dial` (address, CLIR) becomes the string
 //!   Dial Call takes. CLIR invocation and suppression are the GSM
 //!   supplementary-service prefixes `#31#` and `*31#` (3GPP TS 22.030);
-//!   whether the modem honours them is to be checked on the phone.
+//!   whether the modem honours them is to be checked on the phone. 112
+//!   and 911 never get one: `*31#112` may not be recognised as an
+//!   emergency call.
+//! - [`emergency_plan`]: how `emergencyDial` places a call (doha_android
+//!   #295): as an emergency call (QMI call type 9), as a normal one, or
+//!   not at all when Android says it is a test with an emergency number.
 //! - [`calls`]: QMI calls to AIDL calls. A call in a state Android has no
 //!   word for (disconnecting, end) is left out, which is how Android sees
 //!   a call end. Set-up of an MO call counts as dialing.
@@ -48,6 +53,17 @@ pub mod clir {
     pub const SUPPRESSION: i32 = 2;
 }
 
+/// `EmergencyCallRouting`.
+pub mod routing {
+    pub const UNKNOWN: i32 = 0;
+    pub const EMERGENCY: i32 = 1;
+    pub const NORMAL: i32 = 2;
+}
+
+/// Numbers that are emergency numbers everywhere (3GPP TS 22.101 section
+/// 10.1.1): no CLIR prefix goes in front of them.
+const ALWAYS_EMERGENCY: [&str; 2] = ["112", "911"];
+
 /// The longest number accepted: the TS 24.008 called party BCD number
 /// holds 40 digits; 64 leaves room for the CLIR prefix and a `+`.
 pub const MAX_NUMBER: usize = 64;
@@ -83,12 +99,77 @@ pub fn dial_string(address: &str, clir_mode: i32) -> Result<String, i32> {
         return Err(radio_error::INVALID_ARGUMENTS);
     }
     let prefix = match clir_mode {
+        _ if (0..=2).contains(&clir_mode) && ALWAYS_EMERGENCY.contains(&digits) => "",
         clir::DEFAULT => "",
         clir::INVOCATION => "#31#",
         clir::SUPPRESSION => "*31#",
         _ => return Err(radio_error::INVALID_ARGUMENTS),
     };
     Ok(format!("{prefix}{address}"))
+}
+
+/// How `emergencyDial` places the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmergencyPlan {
+    /// Not at all: a test call (`isTesting`) to an emergency number, or one
+    /// short enough to be one. Answered `OPERATION_NOT_ALLOWED`.
+    Refuse,
+    /// As a normal call (call type voice).
+    Normal,
+    /// As an emergency call (call type emergency).
+    Emergency,
+    /// As a normal call, and as an emergency call if the modem refuses
+    /// that.
+    NormalThenEmergency,
+}
+
+impl EmergencyPlan {
+    pub fn name(self) -> &'static str {
+        match self {
+            EmergencyPlan::Refuse => "refuse",
+            EmergencyPlan::Normal => "normal",
+            EmergencyPlan::Emergency => "emergency",
+            EmergencyPlan::NormalThenEmergency => "normal-then-emergency",
+        }
+    }
+}
+
+/// The plan for `emergencyDial` and the bare number to dial (never a CLIR
+/// prefix: Android always passes suppression here), or the `RadioError` to
+/// answer at once. First match wins:
+/// 1. `is_testing`: Android says the number's only source is the test
+///    list, so the call must not reach an emergency centre. An emergency
+///    call setup carries no number, so it must be a normal call; and since
+///    a modem may turn a plain 112 into an emergency call by itself, every
+///    number the guard's [`qmi::guard::check_number`] holds for an
+///    emergency number (or is up to 6 digits) is refused. The radio VTS
+///    dials 911 this way.
+/// 2. a number Dial Call can't take: `INVALID_ARGUMENTS`.
+/// 3. routing normal, not dialed as a known emergency (`known_intent`) and
+///    registered with full service: a normal call first.
+/// 4. everything else: an emergency call.
+///
+/// Sources: AOSP `IRadioVoice.aidl` (emergencyDial),
+/// `EmergencyCallRouting.aidl`, `RadioVoiceProxy.java` (isTesting).
+pub fn emergency_plan(
+    address: &str,
+    routing: i32,
+    known_intent: bool,
+    is_testing: bool,
+    registered: bool,
+) -> Result<(String, EmergencyPlan), i32> {
+    if is_testing && qmi::guard::check_number(address.as_bytes()).is_err() {
+        return Ok((String::new(), EmergencyPlan::Refuse));
+    }
+    let number = dial_string(address, clir::DEFAULT)?;
+    let plan = if is_testing {
+        EmergencyPlan::Normal
+    } else if routing == routing::NORMAL && !known_intent && registered {
+        EmergencyPlan::NormalThenEmergency
+    } else {
+        EmergencyPlan::Emergency
+    };
+    Ok((number, plan))
 }
 
 /// Whether `c` is a DTMF character: 0-9, `*`, `#`, A-D (TS 23.014).
@@ -271,7 +352,12 @@ mod tests {
             dial_string("+31201234567", clir::DEFAULT).unwrap(),
             "+31201234567"
         );
-        assert_eq!(dial_string("112", clir::INVOCATION).unwrap(), "#31#112");
+        // No CLIR prefix in front of 112 or 911 (#295).
+        for clir in [clir::DEFAULT, clir::INVOCATION, clir::SUPPRESSION] {
+            assert_eq!(dial_string("112", clir).unwrap(), "112");
+            assert_eq!(dial_string("+911", clir).unwrap(), "+911");
+        }
+        assert_eq!(dial_string("1120", clir::INVOCATION).unwrap(), "#31#1120");
         assert_eq!(dial_string("0612", clir::SUPPRESSION).unwrap(), "*31#0612");
         assert_eq!(dial_string("*#06#", clir::DEFAULT).unwrap(), "*#06#");
         for bad in ["", "+", "12 34", "12,3", "1+2", "abc", &"1".repeat(61)] {
@@ -288,6 +374,59 @@ mod tests {
         assert_eq!(call_id(0), Err(radio_error::INVALID_ARGUMENTS));
         assert_eq!(call_id(256), Err(radio_error::INVALID_ARGUMENTS));
         assert_eq!(call_id(-1), Err(radio_error::INVALID_ARGUMENTS));
+    }
+
+    #[test]
+    fn emergency_plans() {
+        use EmergencyPlan::*;
+        let own = "0612345678";
+        // Not a test: always a call, emergency unless routed normal with
+        // full service and no known intent.
+        for n in ["112", "911", "999", "08", own, "+31612345678"] {
+            for reg in [false, true] {
+                for intent in [false, true] {
+                    for rt in [routing::UNKNOWN, routing::EMERGENCY, routing::NORMAL] {
+                        let (num, plan) = emergency_plan(n, rt, intent, false, reg).unwrap();
+                        assert_eq!(num, n, "bare number, no CLIR prefix");
+                        let want = if rt == routing::NORMAL && !intent && reg {
+                            NormalThenEmergency
+                        } else {
+                            Emergency
+                        };
+                        assert_eq!(plan, want, "{n} {rt} {intent} {reg}");
+                    }
+                }
+            }
+        }
+        // A test: never an emergency call, and emergency or short numbers
+        // not at all, whatever the routing and intent.
+        for rt in [routing::UNKNOWN, routing::EMERGENCY, routing::NORMAL] {
+            for intent in [false, true] {
+                for reg in [false, true] {
+                    for n in [
+                        "112", "911", "+112", "0112", "999", "08", "123456", "*31#112",
+                    ] {
+                        assert_eq!(
+                            emergency_plan(n, rt, intent, true, reg),
+                            Ok((String::new(), Refuse)),
+                            "{n}"
+                        );
+                    }
+                    assert_eq!(
+                        emergency_plan(own, rt, intent, true, reg),
+                        Ok((own.to_string(), Normal))
+                    );
+                }
+            }
+        }
+        // Not dialable.
+        for bad in ["", "12 34", "abc", "1,2"] {
+            assert_eq!(
+                emergency_plan(bad, routing::EMERGENCY, true, false, true),
+                Err(radio_error::INVALID_ARGUMENTS),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

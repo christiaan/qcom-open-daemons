@@ -255,7 +255,7 @@ mod tests {
     use crate::voice::{dial_request, Voice};
     use crate::{Client, Error, TlvWriter};
 
-    const EMERGENCY_TYPE: u8 = 9;
+    const EMERGENCY_TYPE: u8 = call_type::EMERGENCY;
 
     #[rustfmt::skip]
     const REFUSED: &[&str] = &[
@@ -389,6 +389,11 @@ mod tests {
             .client()
             .call_and_wait(msg::DIAL_CALL, &p, 0x2e, T)
             .is_err());
+        // `Voice::dial_as`, the emergency path's call (#295).
+        for n in ["112", "0201234567"] {
+            let r = v.dial_as(n, Some(EMERGENCY_TYPE), T);
+            assert!(matches!(r, Err(Error::Blocked(Blocked::CallType))), "{n}");
+        }
         assert!(mock.sent.borrow().is_empty());
     }
 
