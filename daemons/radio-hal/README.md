@@ -132,9 +132,21 @@ or netlink request, unless all of this holds (`Data::gate`):
    is on; it never turns anything on, and nothing here approves by itself.
    It is used up (cleared) when it counts and whenever the SIM is removed,
    replaced or unreadable, so an old approval can't allow a SIM later. It is
-   looked at at `setUserDataEnabled` and `setupDataCall`, so after writing it
-   the writer makes Android try again by turning the switch off and on
-   (a refusal for another SIM gives Android no retry time).
+   also void if it was written while the switch was off or setup unfinished:
+   the service clears the property whenever Android reports the switch off
+   or turning on (or setup unfinished when it looks), so the approval must
+   be written after the switch is on. If a clear fails (the property can't
+   be written), no approval counts until a clear works. The id is a 32-bit
+   hash of the ICCID: an approval proves the same hash, a collision between
+   two SIMs is negligible.
+   **Writer procedure:** (1) turn the switch on (`svc data enable`); data
+   stays refused and `approval_needed` is published; (2) read
+   `approval_needed` again (the first ICCID read after a SIM change clears
+   an approval written earlier) and write that value to `approve_sim`;
+   (3) ask Android to try again without turning the switch off (a second
+   `svc data enable`, or Android's own report or retry); it is looked at at
+   `setUserDataEnabled` and `setupDataCall` (a refusal for another SIM gives
+   Android no retry time). Switching off and on after the write voids it.
    The off, on, off, on route stays as well.
 
    What was seen is forgotten when the SIM is removed, replaced, unreadable

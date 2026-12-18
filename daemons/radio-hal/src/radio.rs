@@ -2524,6 +2524,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
     /// allowing data for the SIM that is in.
     pub fn set_user_data_enabled(&mut self, on: bool) -> i32 {
         let was = self.data.user_enabled.replace(on);
+        self.data.switch_seen(on, was);
         if was != Some(on) {
             info!("mobile data switch: {}", if on { "on" } else { "off" });
         }
@@ -5360,13 +5361,13 @@ mod data_tests {
         assert!(set_up_is_refused(&mut r));
         d.set_prop(APPROVE_PROP, "");
         assert!(set_up_is_refused(&mut r));
-        // Switch off: still refused, and the approval isn't used up.
+        // Switch off: still refused, and the approval is void.
         let (_m, d, mut r) = other_sim();
         r.set_user_data_enabled(false);
         d.set_prop(APPROVE_PROP, &b);
         r.set_user_data_enabled(false);
         assert!(set_up_is_refused(&mut r));
-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], b);
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
         // Setup not finished.
         let (_m, d, mut r) = other_sim();
         d.props.lock().unwrap().remove(PROVISIONED_PROP);
@@ -5382,6 +5383,78 @@ mod data_tests {
         card(&m, &mut r, None);
         d.set_prop(APPROVE_PROP, &b);
         assert!(set_up_is_refused(&mut r));
+    }
+
+    /// An approval written while the switch is off (or setup unfinished)
+    /// doesn't count when the switch is turned on later.
+    #[test]
+    fn approval_written_while_off_is_void() {
+        use crate::data::APPROVE_PROP;
+        let (_a, b) = approval_ids();
+        let (_m, d, mut r) = other_sim();
+        r.set_user_data_enabled(false);
+        d.set_prop(APPROVE_PROP, &b);
+        r.set_user_data_enabled(true);
+        assert!(set_up_is_refused(&mut r));
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+        // Written while on and then the switch goes off: void too.
+        d.set_prop(APPROVE_PROP, &b);
+        reports(&mut r, &[false]);
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+        // Written before setup was finished: gone when it is seen.
+        let (_m, d, mut r) = other_sim();
+        d.props.lock().unwrap().remove(PROVISIONED_PROP);
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(set_up_is_refused(&mut r));
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+        d.set_prop(PROVISIONED_PROP, "1");
+        assert!(set_up_is_refused(&mut r));
+    }
+
+    /// The writer procedure: the switch on first (refused, the need is
+    /// published), then the approval, then a retry with no toggling.
+    #[test]
+    fn approval_writer_procedure() {
+        use crate::data::{APPROVE_PROP, NEEDED_PROP};
+        let (_a, b) = approval_ids();
+        let (_m, d, mut r) = other_sim();
+        r.set_user_data_enabled(false);
+        reports(&mut r, &[true]);
+        assert!(set_up_is_refused(&mut r));
+        let need = d.props.lock().unwrap()[NEEDED_PROP].clone();
+        assert_eq!(need, b);
+        d.set_prop(APPROVE_PROP, &need);
+        // Android repeating the report, or its retry, takes it.
+        r.set_user_data_enabled(true);
+        assert!(!set_up_is_refused(&mut r));
+        assert_eq!(d.props.lock().unwrap()[SIM_PROP], b);
+    }
+
+    /// If the approval can't be cleared it doesn't count, and no approval
+    /// survives a SIM swap meanwhile.
+    #[test]
+    fn approval_refused_when_it_cannot_be_cleared() {
+        use crate::data::APPROVE_PROP;
+        let (_a, b) = approval_ids();
+        let fail = format!("__fail_set:{APPROVE_PROP}");
+        let (m, d, mut r) = other_sim();
+        d.set_prop(&fail, "1");
+        d.set_prop(APPROVE_PROP, &b);
+        assert!(set_up_is_refused(&mut r));
+        assert_ne!(d.props.lock().unwrap().get(SIM_PROP), Some(&b));
+        // The SIM changes while clearing fails: the old approval stays in
+        // the property, but back on B it must not count once clearing works.
+        card(&m, &mut r, None);
+        set_iccid(&m, &SIM_A);
+        card(&m, &mut r, Some(USIM_READY));
+        card(&m, &mut r, None);
+        set_iccid(&m, &SIM_B);
+        card(&m, &mut r, Some(USIM_READY));
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], b);
+        assert!(set_up_is_refused(&mut r));
+        d.props.lock().unwrap().remove(&fail);
+        assert!(set_up_is_refused(&mut r));
+        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
     }
 
     /// An approval given for SIM B is gone when the SIM changes: A and

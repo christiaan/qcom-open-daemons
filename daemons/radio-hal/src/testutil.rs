@@ -564,6 +564,9 @@ impl DataPlatform<MockT> for MockPlatform {
 
     fn set_prop(&mut self, name: &str, value: &str) -> bool {
         let mut props = self.props.lock().unwrap();
+        if props.contains_key(&format!("__fail_set:{name}")) {
+            return false;
+        }
         props.insert(name.into(), value.into());
         true
     }

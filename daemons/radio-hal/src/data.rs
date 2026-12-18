@@ -814,6 +814,9 @@ pub struct Data<T: Transport> {
     /// [`SIM_PROP`] as set by this process, which counts even if the
     /// property couldn't be written.
     pub sim: Option<String>,
+    /// Clearing [`APPROVE_PROP`] failed: whatever it holds may be an old
+    /// approval, so no approval counts until a clear works.
+    pub approval_stuck: bool,
     /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
     pub gate_epoch: Arc<AtomicU64>,
     /// The card reported something, or a setup began, and its ICCID isn't
@@ -842,6 +845,7 @@ impl<T: Transport> Default for Data<T> {
             user_enabled: None,
             choice: Choice::default(),
             sim: None,
+            approval_stuck: false,
             gate_epoch: Arc::new(AtomicU64::new(0)),
             sim_unchecked: Arc::default(),
             gate_next: None,
@@ -922,6 +926,9 @@ impl<T: Transport> Data<T> {
         let Some(p) = self.platform.clone() else {
             return;
         };
+        if self.approval_stuck && !self.clear_approval() {
+            return;
+        }
         let (approved, finished) = {
             let l = lock(&p);
             (l.prop(APPROVE_PROP), l.prop(PROVISIONED_PROP))
@@ -929,7 +936,12 @@ impl<T: Transport> Data<T> {
         let Some(approved) = approved.filter(|a| !a.is_empty()) else {
             return;
         };
-        if finished.as_deref() != Some("1") || self.user_enabled != Some(true) {
+        if finished.as_deref() != Some("1") {
+            // Written before setup was finished: void, not kept for later.
+            self.clear_approval();
+            return;
+        }
+        if self.user_enabled != Some(true) {
             return;
         }
         // A value for another SIM is left alone: it may be for the one
@@ -939,12 +951,40 @@ impl<T: Transport> Data<T> {
         }
         if self.sim.as_deref() == sim {
             // Allowed already.
-            lock(&p).set_prop(APPROVE_PROP, "");
+            self.clear_approval();
+            return;
+        }
+        // Used up before it counts: if it can't be cleared it could
+        // survive a SIM swap, so then it doesn't count at all.
+        if !self.clear_approval() {
             return;
         }
         info!("mobile data approved for this SIM");
         self.allow_sim(approved);
-        lock(&p).set_prop(APPROVE_PROP, "");
+    }
+
+    /// Empties [`APPROVE_PROP`]; `false` if that failed, which blocks all
+    /// approvals until a clear works.
+    fn clear_approval(&mut self) -> bool {
+        let ok = match &self.platform {
+            Some(p) => lock(p).set_prop(APPROVE_PROP, ""),
+            None => true,
+        };
+        if !ok && !self.approval_stuck {
+            warn!("can't clear {APPROVE_PROP}: approvals are refused until it can be");
+        }
+        self.approval_stuck = !ok;
+        ok
+    }
+
+    /// Android reported the switch: an approval only counts if it was
+    /// written while the switch was on, so one found when the switch is off
+    /// or turns on is an old write and is voided. (The writer turns the
+    /// switch on first, then writes.)
+    pub fn switch_seen(&mut self, on: bool, was: Option<bool>) {
+        if !on || was != Some(true) {
+            self.clear_approval();
+        }
     }
 
     /// Publishes (or withdraws) [`NEEDED_PROP`].
@@ -957,9 +997,7 @@ impl<T: Transport> Data<T> {
     /// The SIM changed or went: an approval was for the old one.
     pub fn sim_changed(&mut self) {
         self.set_needed(None);
-        if let Some(p) = &self.platform {
-            lock(p).set_prop(APPROVE_PROP, "");
-        }
+        self.clear_approval();
     }
 
     /// Android may report the switch by itself now: the SIM changed or is
